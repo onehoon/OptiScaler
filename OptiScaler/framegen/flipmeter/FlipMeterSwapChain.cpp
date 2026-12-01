@@ -956,10 +956,28 @@ HRESULT FlipMeterSwapChain::Resize(UINT bufferCount, UINT width, UINT height, DX
     return result;
 }
 
-void FlipMeterSwapChain::Shutdown()
+void FlipMeterSwapChain::PrepareForRelease()
+{
+    if (!_presenter.joinable())
+        return;
+
+    const auto presenterTid = GetThreadId(_presenter.native_handle());
+    LOG_INFO("Preparing Flip Meter proxy {:X} for release; presenter TID {}", (size_t) this, presenterTid);
+
+    StopPresenter();
+    LOG_INFO("Flip Meter presenter joined for release; proxy {:X}, TID {}", (size_t) this, presenterTid);
+
+    WaitForGpu();
+    LOG_DEBUG("Flip Meter release GPU drain complete; proxy {:X}", (size_t) this);
+}
+
+void FlipMeterSwapChain::DrainPresenter() { WaitForGpu(); }
+
+void FlipMeterSwapChain::Shutdown(bool waitForGpu)
 {
     StopPresenter();
-    WaitForGpu();
+    if (waitForGpu)
+        WaitForGpu();
 
     if (_flipMeter != nullptr)
     {
