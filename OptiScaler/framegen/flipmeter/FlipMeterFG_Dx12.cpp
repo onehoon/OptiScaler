@@ -296,6 +296,12 @@ bool FlipMeterFG_Dx12::OwnsSwapchain(IUnknown* swapchain) const
     return swapchain != nullptr && _proxy != nullptr && static_cast<IUnknown*>(_proxy) == swapchain;
 }
 
+void FlipMeterFG_Dx12::ArmFirstPresentAfterFactoryReuse(IUnknown* swapchain)
+{
+    if (OwnsSwapchain(swapchain))
+        _proxy->ArmFirstPresentAfterFactoryReuse();
+}
+
 void FlipMeterFG_Dx12::PrepareForRelease()
 {
     if (_proxy != nullptr)
