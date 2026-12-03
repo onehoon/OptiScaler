@@ -214,7 +214,7 @@ class DECLSPEC_UUID("6d0a3c0e-4c6b-4a5e-9d3f-0c5d1f6f1b77") FlipMeterSwapChain f
     ID3D12Resource* RealCopy(UINT set);
 
     void PresenterLoop();
-    HRESULT PresentQueued(const QueuedFrame& frame, bool traceFactoryPresent = false);
+    HRESULT PresentQueued(const QueuedFrame& frame);
     void WaitUntil(INT64 qpc) const;
     // Waits for the presenter to be done with a set and makes the game's queue wait for its copies of it
     void WaitForSet(UINT set);

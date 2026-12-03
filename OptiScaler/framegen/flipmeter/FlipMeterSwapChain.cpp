@@ -625,9 +625,6 @@ void FlipMeterSwapChain::ArmFirstPresentAfterFactoryReuse()
     const bool skipResize = Config::Instance()->FGSkipResizeBuffers.value_or_default();
     std::scoped_lock lock(_presenterMutex);
     _firstPresentAfterFactoryReuse = !_stopPresenter && !skipResize;
-    LOG_INFO("FlipMeterFactoryPresent stage={} proxy={:X} tid={} stopped={} skipResize={}",
-             _firstPresentAfterFactoryReuse ? "armed" : "skipped", (size_t) this, GetCurrentThreadId(), _stopPresenter,
-             skipResize);
 }
 
 HRESULT FlipMeterSwapChain::PresentFrames(UINT syncInterval, UINT flags,
@@ -729,27 +726,16 @@ HRESULT FlipMeterSwapChain::PresentFrames(UINT syncInterval, UINT flags,
 
         const bool presentInline = ownsProxy && target && (!active || paused) && frame.generated == 0 &&
                                    !frame.metered && !locked && idle && !stopped && !skipResize;
-        LOG_INFO("FlipMeterFactoryPresent stage={} proxy={:X} frame={} tid={} ownsProxy={} target={} active={} "
-                 "paused={} generated={} metered={} fgMutexHeld={} idle={} stopped={} skipResize={}",
-                 presentInline ? "consumed" : "skipped", (size_t) this, frame.presentId, GetCurrentThreadId(),
-                 ownsProxy, target, active, paused, frame.generated, frame.metered, locked, idle, stopped, skipResize);
         if (presentInline)
         {
             advanceGameFrame();
-            LOG_INFO("FlipMeterFactoryPresent stage=inline_enter proxy={:X} real={:X} gameQueue={:X} presentQueue={:X} "
-                     "frame={} set={} tid={} ready={} copyFence={}",
-                     (size_t) this, (size_t) _real, (size_t) _queue, (size_t) _presentQueue, frame.presentId, frame.set,
-                     GetCurrentThreadId(), frame.readyValue, _presenterCopies.value);
-            const HRESULT result = PresentQueued(frame, true);
+            const HRESULT result = PresentQueued(frame);
             _lastResult = result;
             {
                 std::scoped_lock lock(_presenterMutex);
                 _setReleased[frame.set] = _presenterCopies.value;
             }
-            LOG_INFO("FlipMeterFactoryPresent stage=inline_return proxy={:X} frame={} set={} tid={} copyFence={} "
-                     "hr={:08X}",
-                     (size_t) this, frame.presentId, frame.set, GetCurrentThreadId(), _presenterCopies.value,
-                     (UINT) result);
+            LOG_DEBUG("First preserved Flip Meter frame presented inline: {:08X}", (UINT) result);
             return result;
         }
     }
@@ -799,7 +785,7 @@ void FlipMeterSwapChain::PresenterLoop()
     }
 }
 
-HRESULT FlipMeterSwapChain::PresentQueued(const QueuedFrame& frame, bool traceFactoryPresent)
+HRESULT FlipMeterSwapChain::PresentQueued(const QueuedFrame& frame)
 {
     // Paced from when its frames are ready, frame generation takes its time on the GPU
     WaitForFence(_gameCopies.fence, frame.readyValue, _readyEvent);
@@ -809,11 +795,7 @@ HRESULT FlipMeterSwapChain::PresentQueued(const QueuedFrame& frame, bool traceFa
     INT64 targetQpc = std::clamp(_lastTargetQpc + frame.step, now, now + frame.step);
 
     if (!_presenterCopies.Begin())
-    {
-        if (traceFactoryPresent)
-            LOG_ERROR("FlipMeterFactoryPresent stage=copy_begin_failed frame={}", frame.presentId);
         return DXGI_ERROR_INVALID_CALL;
-    }
 
     HRESULT result = S_OK;
 
@@ -837,9 +819,6 @@ HRESULT FlipMeterSwapChain::PresentQueued(const QueuedFrame& frame, bool traceFa
 
         if (FAILED(result))
         {
-            if (traceFactoryPresent)
-                LOG_ERROR("FlipMeterFactoryPresent stage=get_buffer_failed frame={} hr={:08X}", frame.presentId,
-                          (UINT) result);
             break;
         }
 
