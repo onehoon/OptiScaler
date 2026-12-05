@@ -558,6 +558,13 @@ void DLSSG_Vk::EvaluateState(FG_Constants& fgConstants)
                  IsPaused());
         state.fgChanged = false;
         UpdateTarget();
+
+        if (_liveCountFallbackResetPending)
+            _liveCountFallbackResetPending = false;
+        else
+        {
+            state.vulkanDlssgLiveCountChange = false;
+        }
     }
 
     state.scChanged = false;
@@ -598,9 +605,14 @@ bool DLSSG_Vk::Dispatch()
     }
 
     const auto previousCount = _framesToInterpolate;
+    auto& state = State::Instance();
+    if (state.vulkanDlssgLiveCountChange)
+        LOG_INFO("Vulkan DLSSG live fixed-count edit requested at frame {}", FrameCount());
+
     const bool optionsAccepted = SetOptions(false);
-    if (_framesToInterpolate != previousCount)
+    if (state.vulkanDlssgLiveCountChange && _framesToInterpolate != previousCount)
     {
+        state.vulkanDlssgLiveCountChange = false;
         if (optionsAccepted)
         {
             _diagnosticSamplePresent = _diagnosticPresentCount;
@@ -611,9 +623,16 @@ bool DLSSG_Vk::Dispatch()
         }
         else
         {
-            LOG_ERROR("Vulkan DLSSG multiplier options rejected {} -> {} at frame {}; no count change is reported "
-                      "as applied",
-                      previousCount, _framesToInterpolate, FrameCount());
+            const auto submittedCount = _framesToInterpolate;
+            _framesToInterpolate = previousCount;
+            Config::Instance()->FGDLSSGInterpolationCount = previousCount;
+            _liveCountFallbackResetPending = true;
+            state.fgChanged = true;
+            LOG_ERROR("Vulkan DLSSG multiplier options rejected {} -> {} at frame {}; restored the last accepted "
+                      "count {} and scheduled one safe restart fallback",
+                      previousCount, submittedCount, FrameCount(), previousCount);
+
+            return false;
         }
     }
 
