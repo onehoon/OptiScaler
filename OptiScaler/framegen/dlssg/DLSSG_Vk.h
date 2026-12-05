@@ -47,7 +47,7 @@ class DLSSG_Vk : public virtual IFGFeature_Vk, public DLSSG_Common
     UINT64 _diagnosticPresentCount = 0;
     UINT64 _diagnosticSamplePresent = 0;
     UINT64 _diagnosticTransitionEndPresent = 0;
-    bool _liveCountFallbackResetPending = false;
+    bool _liveCountFallbackPending = false;
 
     bool SetupStreamline(VkDevice device);
     void LogDiagnosticPresentQueue(VkQueue queue);

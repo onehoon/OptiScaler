@@ -559,12 +559,8 @@ void DLSSG_Vk::EvaluateState(FG_Constants& fgConstants)
         state.fgChanged = false;
         UpdateTarget();
 
-        if (_liveCountFallbackResetPending)
-            _liveCountFallbackResetPending = false;
-        else
-        {
+        if (!_liveCountFallbackPending)
             state.vulkanDlssgLiveCountChange = false;
-        }
     }
 
     state.scChanged = false;
@@ -606,17 +602,20 @@ bool DLSSG_Vk::Dispatch()
 
     const auto previousCount = _framesToInterpolate;
     auto& state = State::Instance();
-    if (state.vulkanDlssgLiveCountChange)
+    const bool liveCountChange = state.vulkanDlssgLiveCountChange;
+    const bool fallbackAttempt = _liveCountFallbackPending;
+    if (liveCountChange)
         LOG_INFO("Vulkan DLSSG live fixed-count edit requested at frame {}", FrameCount());
 
     const bool optionsAccepted = SetOptions(false);
-    if (state.vulkanDlssgLiveCountChange && _framesToInterpolate != previousCount)
-    {
+    const bool countChanged = _framesToInterpolate != previousCount;
+    if (liveCountChange)
         state.vulkanDlssgLiveCountChange = false;
+
+    if (liveCountChange && countChanged && !fallbackAttempt)
+    {
         if (optionsAccepted)
         {
-            _diagnosticSamplePresent = _diagnosticPresentCount;
-            _diagnosticTransitionEndPresent = _diagnosticPresentCount + 600;
             LOG_INFO("Vulkan DLSSG multiplier options accepted {} -> {} at frame {}, active {}, paused {}; "
                      "SL GetState output counters are not sampled because the API is not thread-safe",
                      previousCount, _framesToInterpolate, FrameCount(), IsActive(), IsPaused());
@@ -625,15 +624,50 @@ bool DLSSG_Vk::Dispatch()
         {
             const auto submittedCount = _framesToInterpolate;
             _framesToInterpolate = previousCount;
-            Config::Instance()->FGDLSSGInterpolationCount = previousCount;
-            _liveCountFallbackResetPending = true;
+            _liveCountFallbackPending = true;
             state.fgChanged = true;
-            LOG_ERROR("Vulkan DLSSG multiplier options rejected {} -> {} at frame {}; restored the last accepted "
-                      "count {} and scheduled one safe restart fallback",
-                      previousCount, submittedCount, FrameCount(), previousCount);
+            LOG_ERROR("Vulkan DLSSG multiplier options rejected {} -> {} at frame {}; preserving the requested "
+                      "count and scheduling one safe restart fallback",
+                      previousCount, submittedCount, FrameCount());
 
             return false;
         }
+    }
+
+    if (fallbackAttempt)
+    {
+        _liveCountFallbackPending = false;
+        if (!optionsAccepted)
+        {
+            const auto rejectedCount = _framesToInterpolate;
+            _framesToInterpolate = previousCount;
+            Config::Instance()->FGDLSSGInterpolationCount = previousCount;
+
+            const bool restored = SetOptions(false);
+            if (!restored)
+            {
+                LOG_ERROR("Vulkan DLSSG restart fallback rejected {} and restoration of accepted count {} failed; "
+                          "disabling frame generation",
+                          rejectedCount, previousCount);
+                Config::Instance()->FGEnabled = false;
+                Deactivate();
+                return false;
+            }
+
+            LOG_WARN("Vulkan DLSSG restart fallback rejected {} at frame {}; restored accepted count {} without "
+                     "another reset",
+                     rejectedCount, FrameCount(), previousCount);
+            return false;
+        }
+
+        LOG_INFO("Vulkan DLSSG restart fallback accepted requested count {} at frame {}", _framesToInterpolate,
+                 FrameCount());
+    }
+
+    if (countChanged && optionsAccepted)
+    {
+        _diagnosticSamplePresent = _diagnosticPresentCount;
+        _diagnosticTransitionEndPresent = _diagnosticPresentCount + 600;
     }
 
     if (!SetConstants(fIndex, (uint32_t) willDispatchFrame, velocity->width, velocity->height))
