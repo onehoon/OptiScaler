@@ -10,6 +10,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <upscalers/nvngx/Nvngx_RR.h>
 #include <framegen/xefg/XeFG_Dx12.h>
+#include <hooks/Vulkan_Hooks.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <imgui/ImGuiNotify.hpp>
 
@@ -72,6 +73,92 @@ static void* FindExport(HMODULE module, const char* name)
 static bool HasPluginJson(bool result, const char** pluginJSON)
 {
     return result && pluginJSON != nullptr && *pluginJSON != nullptr && **pluginJSON != '\0';
+}
+
+static bool IsCustomNvngxFgVulkanDiag(sl::RenderAPI api, bool apiKnown)
+{
+    const auto& state = State::Instance();
+    return apiKnown && api == sl::RenderAPI::eVulkan && state.activeFgInput == FGInput::NvngxFG &&
+           state.activeFgNvngx == FGNvngxReplacement::Custom;
+}
+
+static const char* GetSlFeatureName(sl::Feature feature)
+{
+    if (feature == sl::kFeatureDLSS)
+        return "DLSS";
+    if (feature == sl::kFeatureDLSS_G)
+        return "DLSS-G";
+    return "other";
+}
+
+static void LogFeatureRequirements(const sl::FeatureRequirements& requirements)
+{
+    LOG_INFO("[VulkanCustomFGDiag] requirements version={} flags={:X} cpuThreads={} viewports={} tags={}",
+             requirements.structVersion, static_cast<uint32_t>(requirements.flags), requirements.maxNumCPUThreads,
+             requirements.maxNumViewports, requirements.numRequiredTags);
+
+    if (requirements.requiredTags != nullptr)
+    {
+        for (uint32_t i = 0; i < requirements.numRequiredTags; ++i)
+            LOG_INFO("[VulkanCustomFGDiag] required tag[{}]={}", i, requirements.requiredTags[i]);
+    }
+
+    if (requirements.structVersion < sl::kStructVersion2)
+        return;
+
+    LOG_INFO("[VulkanCustomFGDiag] Vulkan requirements computeQueues={} graphicsQueues={} opticalFlowQueues={} "
+             "deviceExtensions={} instanceExtensions={} features12={} features13={}",
+             requirements.vkNumComputeQueuesRequired, requirements.vkNumGraphicsQueuesRequired,
+             requirements.vkNumOpticalFlowQueuesRequired, requirements.vkNumDeviceExtensions,
+             requirements.vkNumInstanceExtensions, requirements.vkNumFeatures12, requirements.vkNumFeatures13);
+
+    const auto logNames = [](const char* label, uint32_t count, const char** names)
+    {
+        if (names == nullptr)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] {} names=<null>", label);
+            return;
+        }
+
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (names[i] != nullptr)
+                LOG_INFO("[VulkanCustomFGDiag] {}[{}]={}", label, i, names[i]);
+        }
+    };
+
+    logNames("deviceExtension", requirements.vkNumDeviceExtensions, requirements.vkDeviceExtensions);
+    logNames("instanceExtension", requirements.vkNumInstanceExtensions, requirements.vkInstanceExtensions);
+    logNames("feature12", requirements.vkNumFeatures12, requirements.vkFeatures12);
+    logNames("feature13", requirements.vkNumFeatures13, requirements.vkFeatures13);
+}
+
+static void LogPluginJsonFields(const nlohmann::json& json, const char* phase)
+{
+    static constexpr std::array<const char*, 13> fields = {
+        "/external/vk/device/queues/compute/count",
+        "/external/vk/device/queues/graphics/count",
+        "/external/vk/instance/extensions",
+        "/external/vk/device/extensions",
+        "/external/vk/device/1.2_features",
+        "/external/vk/device/1.3_features",
+        "/hooks",
+        "/exclusive_hooks",
+        "/external/feature/tags",
+        "/external/hws/required",
+        "/vsync/supported",
+        "/external/vk/device/queues/compute",
+        "/external/vk/device/queues/graphics",
+    };
+
+    for (const auto* field : fields)
+    {
+        const nlohmann::json::json_pointer pointer(field);
+        if (!json.contains(pointer))
+            LOG_INFO("[VulkanCustomFGDiag] plugin JSON {} {}=<missing>", phase, field);
+        else
+            LOG_INFO("[VulkanCustomFGDiag] plugin JSON {} {}={}", phase, field, json.at(pointer).dump());
+    }
 }
 
 // SystemCaps lives inside sl.common's image. When Streamline drops one sl.common copy and keeps another,
@@ -199,6 +286,72 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
 
     // renderAPI is optional so need to be careful, should only matter for Vulkan
     renderApi = localPref.renderAPI;
+    renderApiKnown = localPref.renderAPI != sl::RenderAPI::eCount;
+
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag(localPref.renderAPI, renderApiKnown);
+    if (diagnosticPath)
+    {
+        const auto gpu = IdentifyGpu::getPrimaryGpu();
+        LOG_INFO("[VulkanCustomFGDiag] slInit entry caller={} sdkVersion={} interposerVersion={}.{}.{} "
+                 "renderAPI={} applicationId={} flags={:X} requestedFeatures={} pluginPaths={} gpuVendor={} "
+                 "gpuDevice={:X} gpuName={}",
+                 Util::WhoIsTheCaller(_ReturnAddress()), sdkVersion, State::Instance().streamlineVersion.major,
+                 State::Instance().streamlineVersion.minor, State::Instance().streamlineVersion.patch,
+                 static_cast<uint32_t>(localPref.renderAPI), localPref.applicationId,
+                 static_cast<uint64_t>(localPref.flags), localPref.numFeaturesToLoad, localPref.numPathsToPlugins,
+                 static_cast<uint32_t>(gpu.vendorId), gpu.deviceId, gpu.name);
+
+        if (localPref.featuresToLoad != nullptr)
+        {
+            for (uint32_t i = 0; i < localPref.numFeaturesToLoad; ++i)
+                LOG_INFO("[VulkanCustomFGDiag] requested feature[{}]={} ({})", i,
+                         static_cast<uint32_t>(localPref.featuresToLoad[i]),
+                         GetSlFeatureName(localPref.featuresToLoad[i]));
+        }
+
+        if (localPref.pathsToPlugins != nullptr)
+        {
+            for (uint32_t i = 0; i < localPref.numPathsToPlugins; ++i)
+            {
+                const auto* path = localPref.pathsToPlugins[i];
+                LOG_INFO("[VulkanCustomFGDiag] requested plugin path[{}]={}", i,
+                         path != nullptr ? wstring_to_string(path) : "<null>");
+            }
+        }
+    }
+
+    const auto callOriginal = [&](const sl::Preferences& effectivePref)
+    {
+        if (diagnosticPath)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] slInit effective renderAPI={} applicationId={} flags={:X} "
+                     "features={} pluginPaths={}",
+                     static_cast<uint32_t>(effectivePref.renderAPI), effectivePref.applicationId,
+                     static_cast<uint64_t>(effectivePref.flags), effectivePref.numFeaturesToLoad,
+                     effectivePref.numPathsToPlugins);
+            if (effectivePref.featuresToLoad != nullptr)
+            {
+                for (uint32_t i = 0; i < effectivePref.numFeaturesToLoad; ++i)
+                    LOG_INFO("[VulkanCustomFGDiag] effective feature[{}]={} ({})", i,
+                             static_cast<uint32_t>(effectivePref.featuresToLoad[i]),
+                             GetSlFeatureName(effectivePref.featuresToLoad[i]));
+            }
+            if (effectivePref.pathsToPlugins != nullptr)
+            {
+                for (uint32_t i = 0; i < effectivePref.numPathsToPlugins; ++i)
+                {
+                    const auto* path = effectivePref.pathsToPlugins[i];
+                    LOG_INFO("[VulkanCustomFGDiag] effective plugin path[{}]={}", i,
+                             path != nullptr ? wstring_to_string(path) : "<null>");
+                }
+            }
+        }
+
+        const auto result = o_slInit(effectivePref, sdkVersion);
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] slInit result={:X}", static_cast<uint32_t>(result));
+        return result;
+    };
 
     State::Instance().slFGInputs.reportEngineType(localPref.engine);
 
@@ -330,7 +483,7 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
         localPref.numFeaturesToLoad = (uint32_t) localFeaturesToLoad.size();
 
         // return so that localFeaturesToLoad is valid
-        return o_slInit(localPref, sdkVersion);
+        return callOriginal(localPref);
     }
 
     // bool hookSetTag =
@@ -346,11 +499,23 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
         localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
     }
 
-    return o_slInit(localPref, sdkVersion);
+    return callOriginal(localPref);
 }
 
 sl::Result StreamlineHooks::hkslIsFeatureSupported(sl::Feature feature, const sl::AdapterInfo& adapterInfo)
 {
+    if (State::Instance().activeFgInput == FGInput::NvngxFG)
+    {
+        const auto result = o_slIsFeatureSupported(feature, adapterInfo);
+        if (IsCustomNvngxFgVulkanDiag(renderApi, renderApiKnown))
+            LOG_INFO("[VulkanCustomFGDiag] slIsFeatureSupported feature={} ({}) result={:X} adapterInfo={:X} "
+                     "vkPhysicalDevice={:X} deviceLUIDSize={}",
+                     static_cast<uint32_t>(feature), GetSlFeatureName(feature), static_cast<uint32_t>(result),
+                     reinterpret_cast<uintptr_t>(&adapterInfo),
+                     reinterpret_cast<uintptr_t>(adapterInfo.vkPhysicalDevice), adapterInfo.deviceLUIDSizeInBytes);
+        return result;
+    }
+
     if (feature == sl::kFeatureDLSS_G)
         return sl::Result::eOk;
 
@@ -370,10 +535,53 @@ sl::Result StreamlineHooks::hkslIsFeatureLoaded(sl::Feature feature, bool& loade
 
 sl::Result StreamlineHooks::hkslGetFeatureRequirements(sl::Feature feature, sl::FeatureRequirements& requirements)
 {
+    if (State::Instance().activeFgInput == FGInput::NvngxFG)
+    {
+        const auto result = o_slGetFeatureRequirements(feature, requirements);
+        if (IsCustomNvngxFgVulkanDiag(renderApi, renderApiKnown))
+        {
+            LOG_INFO("[VulkanCustomFGDiag] slGetFeatureRequirements feature={} ({}) result={:X}",
+                     static_cast<uint32_t>(feature), GetSlFeatureName(feature), static_cast<uint32_t>(result));
+            if (result == sl::Result::eOk)
+                LogFeatureRequirements(requirements);
+        }
+        return result;
+    }
+
     if (feature == sl::kFeatureDLSS_G)
         return sl::Result::eOk;
 
     return o_slGetFeatureRequirements(feature, requirements);
+}
+
+sl::Result StreamlineHooks::hkslSetVulkanInfo(const sl::VulkanInfo& info)
+{
+    if (!IsCustomNvngxFgVulkanDiag(sl::RenderAPI::eVulkan, true))
+        return o_slSetVulkanInfo(info);
+
+    LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo entry caller={} structVersion={} instance={:X} physicalDevice={:X} "
+             "device={:X} graphicsQueue={}/{} computeQueue={}/{}",
+             Util::WhoIsTheCaller(_ReturnAddress()), info.structVersion, reinterpret_cast<uintptr_t>(info.instance),
+             reinterpret_cast<uintptr_t>(info.physicalDevice), reinterpret_cast<uintptr_t>(info.device),
+             info.graphicsQueueFamily, info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
+
+    LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo effective graphicsQueue={}/{} computeQueue={}/{} adjusted=false",
+             info.graphicsQueueFamily, info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
+    if (IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        uint32_t addedGraphicsFamily = 0;
+        uint32_t addedGraphicsIndex = 0;
+        const bool addedQueueTracked =
+            VulkanHooks::AddedGraphicsQueue(info.device, addedGraphicsFamily, addedGraphicsIndex);
+        LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo addedGraphicsQueue tracked={} family/index={}/{} "
+                 "matchesSL={}",
+                 addedQueueTracked, addedGraphicsFamily, addedGraphicsIndex,
+                 addedQueueTracked && info.graphicsQueueFamily == addedGraphicsFamily &&
+                     info.graphicsQueueIndex == addedGraphicsIndex);
+    }
+    const auto result = o_slSetVulkanInfo(info);
+    LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
+    return result;
 }
 
 sl::Result StreamlineHooks::hkslGetFeatureVersion(sl::Feature feature, sl::FeatureVersion& version)
@@ -1169,6 +1377,11 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
 
     auto result = o_dlssg_slOnPluginLoad != nullptr && o_dlssg_slOnPluginLoad(params, loaderJSON, pluginJSON);
 
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag(renderApi, renderApiKnown);
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] slOnPluginLoad originalResult={} usableJson={}", result,
+                 HasPluginJson(result, pluginJSON));
+
     if (shouldSpoofArch)
         setArch(currentArch);
 
@@ -1181,6 +1394,9 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
         LOG_ERROR("Failed to parse plugin JSON");
         return result;
     }
+
+    if (diagnosticPath)
+        LogPluginJsonFields(configJson, "before");
 
     // Kill the DLSSG streamline swapchain hooks
     if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
@@ -1235,7 +1451,18 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
             configJson["external"]["vk"]["device"]["1.3_features"].clear();
     }
 
+    const auto& state = State::Instance();
+    if (renderApiKnown && renderApi == sl::RenderAPI::eVulkan && primaryGpu.vendorId == VendorId::Intel &&
+        state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom)
+    {
+        if (configJson.contains("/external/vk/device/queues/graphics/count"_json_pointer))
+            configJson["external"]["vk"]["device"]["queues"]["graphics"]["count"] = 0;
+    }
+
     PatchSL1PluginJson(configJson);
+
+    if (diagnosticPath)
+        LogPluginJsonFields(configJson, "after");
 
     config = configJson.dump();
 
@@ -2126,6 +2353,15 @@ void StreamlineHooks::unhookInterposer()
     if (o_slInit)
         DetourDetach(&(PVOID&) o_slInit, hkslInit);
 
+    if (diagnosticIsFeatureSupportedAttached && o_slIsFeatureSupported)
+        DetourDetach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
+
+    if (diagnosticGetFeatureRequirementsAttached && o_slGetFeatureRequirements)
+        DetourDetach(&(PVOID&) o_slGetFeatureRequirements, hkslGetFeatureRequirements);
+
+    if (diagnosticSetVulkanInfoAttached && o_slSetVulkanInfo)
+        DetourDetach(&(PVOID&) o_slSetVulkanInfo, hkslSetVulkanInfo);
+
     if (o_slInit_sl1)
         DetourDetach(&(PVOID&) o_slInit_sl1, hkslInit_sl1);
 
@@ -2151,6 +2387,17 @@ void StreamlineHooks::unhookInterposer()
     else
     {
         o_slInit = nullptr;
+        if (diagnosticObserverCandidate)
+            o_slIsFeatureSupported = nullptr;
+        if (diagnosticObserverCandidate)
+            o_slGetFeatureRequirements = nullptr;
+        o_slSetVulkanInfo = nullptr;
+        diagnosticIsFeatureSupportedAttached = false;
+        diagnosticGetFeatureRequirementsAttached = false;
+        diagnosticSetVulkanInfoAttached = false;
+        diagnosticObserverCandidate = false;
+        renderApi = sl::RenderAPI::eCount;
+        renderApiKnown = false;
         o_slInit_sl1 = nullptr;
         o_slSetTag = nullptr;
         o_slSetTagForFrame = nullptr;
@@ -2187,6 +2434,13 @@ void StreamlineHooks::forgetInterposer()
     o_slGetFeatureRequirements = nullptr;
     o_slGetFeatureVersion = nullptr;
     o_slGetFeatureFunction = nullptr;
+    o_slSetVulkanInfo = nullptr;
+    diagnosticIsFeatureSupportedAttached = false;
+    diagnosticGetFeatureRequirementsAttached = false;
+    diagnosticSetVulkanInfoAttached = false;
+    diagnosticObserverCandidate = false;
+    renderApi = sl::RenderAPI::eCount;
+    renderApiKnown = false;
     o_slSetFeatureLoaded = nullptr;
     o_slAllocateResources = nullptr;
     o_slFreeResources = nullptr;
@@ -2228,11 +2482,17 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
     State::DisableChecks(owner, "sl.interposer");
 
     if (o_slSetTag || o_slInit || o_slInit_sl1 || o_slSetTag_sl1 || o_slSetConstants_interposer_sl1 ||
-        o_slEvaluateFeature_sl1)
+        o_slEvaluateFeature_sl1 || diagnosticIsFeatureSupportedAttached || diagnosticGetFeatureRequirementsAttached ||
+        diagnosticSetVulkanInfoAttached || o_slSetVulkanInfo != nullptr)
         unhookInterposer();
 
     // After unhookInterposer, it resets hookedInterposerModule
     hookedInterposerModule = slInterposer;
+    // RenderAPI is unknown until slInit. These optional observers are forwarding-only before it is known, and the
+    // feature-query logs are gated on slInit reporting Vulkan; slSetVulkanInfo is itself Vulkan-specific.
+    const bool nvngxDiagCandidate = State::Instance().activeFgInput == FGInput::NvngxFG &&
+                                    State::Instance().activeFgNvngx == FGNvngxReplacement::Custom;
+    diagnosticObserverCandidate = nvngxDiagCandidate;
 
     {
         char dllPath[MAX_PATH];
@@ -2275,6 +2535,8 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 KernelBaseProxy::GetProcAddress_()(slInterposer, "slIsFeatureLoaded"));
             o_slGetFeatureRequirements = reinterpret_cast<decltype(&slGetFeatureRequirements)>(
                 KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureRequirements"));
+            o_slSetVulkanInfo = reinterpret_cast<decltype(&slSetVulkanInfo)>(
+                KernelBaseProxy::GetProcAddress_()(slInterposer, "slSetVulkanInfo"));
             o_slGetFeatureVersion = reinterpret_cast<decltype(&slGetFeatureVersion)>(
                 KernelBaseProxy::GetProcAddress_()(slInterposer, "slGetFeatureVersion"));
             o_slGetFeatureFunction = reinterpret_cast<decltype(&slGetFeatureFunction)>(
@@ -2288,6 +2550,9 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
             if (o_slInit != nullptr)
             {
+                bool attachDiagIsFeatureSupported = false;
+                bool attachDiagGetFeatureRequirements = false;
+                bool attachDiagSetVulkanInfo = false;
                 LOG_TRACE("Hooking v2");
                 DetourTransactionBegin();
                 DetourUpdateThread(GetCurrentThread());
@@ -2337,6 +2602,49 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                         DetourAttach(&(PVOID&) o_slFreeResources, hkslFreeResources);
                 }
 
+                if (nvngxDiagCandidate)
+                {
+                    if (o_slIsFeatureSupported != nullptr)
+                    {
+                        const auto attachResult =
+                            DetourAttach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
+                        attachDiagIsFeatureSupported = attachResult == NO_ERROR;
+                        if (!attachDiagIsFeatureSupported)
+                            LOG_WARN("[VulkanCustomFGDiag] slIsFeatureSupported observer attachment failed: {:X}",
+                                     attachResult);
+                    }
+                    else
+                        LOG_INFO("[VulkanCustomFGDiag] slIsFeatureSupported export unavailable");
+
+                    if (o_slGetFeatureRequirements != nullptr)
+                    {
+                        const auto attachResult =
+                            DetourAttach(&(PVOID&) o_slGetFeatureRequirements, hkslGetFeatureRequirements);
+                        attachDiagGetFeatureRequirements = attachResult == NO_ERROR;
+                        if (!attachDiagGetFeatureRequirements)
+                            LOG_WARN("[VulkanCustomFGDiag] slGetFeatureRequirements observer attachment failed: {:X}",
+                                     attachResult);
+                    }
+                    else
+                        LOG_INFO("[VulkanCustomFGDiag] slGetFeatureRequirements export unavailable");
+
+                    if (o_slSetVulkanInfo != nullptr)
+                    {
+                        const auto attachResult = DetourAttach(&(PVOID&) o_slSetVulkanInfo, hkslSetVulkanInfo);
+                        attachDiagSetVulkanInfo = attachResult == NO_ERROR;
+                        if (!attachDiagSetVulkanInfo)
+                            LOG_WARN("[VulkanCustomFGDiag] slSetVulkanInfo observer attachment failed: {:X}",
+                                     attachResult);
+                    }
+                    else
+                        LOG_INFO("[VulkanCustomFGDiag] optional slSetVulkanInfo export unavailable");
+
+                    LOG_INFO("[VulkanCustomFGDiag] observer exports isSupported={} requirements={} setVulkanInfo={} "
+                             "renderAPI=pending-slInit",
+                             o_slIsFeatureSupported != nullptr, o_slGetFeatureRequirements != nullptr,
+                             o_slSetVulkanInfo != nullptr);
+                }
+
                 // if (o_slGetNativeInterface != nullptr)
                 //     DetourAttach(&(PVOID&) o_slGetNativeInterface, hkslGetNativeInterface);
 
@@ -2347,6 +2655,8 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 if (detourResult != NO_ERROR)
                 {
                     LOG_ERROR("Failed to hook sl.interposer v2: {:X}", detourResult);
+                    if (nvngxDiagCandidate)
+                        LOG_ERROR("[VulkanCustomFGDiag] observer transaction commit failed: {:X}", detourResult);
                     o_slSetTag = nullptr;
                     o_slSetTagForFrame = nullptr;
                     o_slInit = nullptr;
@@ -2361,6 +2671,20 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
                     o_slGetFeatureVersion = nullptr;
                     o_slGetFeatureFunction = nullptr;
                     o_slSetFeatureLoaded = nullptr;
+                    o_slSetVulkanInfo = nullptr;
+                    diagnosticIsFeatureSupportedAttached = false;
+                    diagnosticGetFeatureRequirementsAttached = false;
+                    diagnosticSetVulkanInfoAttached = false;
+                    diagnosticObserverCandidate = false;
+                }
+                else
+                {
+                    diagnosticIsFeatureSupportedAttached = attachDiagIsFeatureSupported;
+                    diagnosticGetFeatureRequirementsAttached = attachDiagGetFeatureRequirements;
+                    diagnosticSetVulkanInfoAttached = attachDiagSetVulkanInfo;
+                    LOG_INFO("[VulkanCustomFGDiag] observer attached isSupported={} requirements={} setVulkanInfo={}",
+                             diagnosticIsFeatureSupportedAttached, diagnosticGetFeatureRequirementsAttached,
+                             diagnosticSetVulkanInfoAttached);
                 }
             }
         }

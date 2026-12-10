@@ -30,6 +30,36 @@ static bool shutdown = false;
 static thread_local bool _skipInit = false;
 static NVNGXClients _clients;
 
+static bool IsCustomNvngxFgVulkanDiag()
+{
+    const auto& state = State::Instance();
+    return state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom;
+}
+
+static bool IsVulkanAvailableForDiag(bool diagnosticPath, const char* query)
+{
+    const bool available = Nvngx_FG::isVulkanAvailable();
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] NGX {} provider Vulkan availability={}", query, available);
+    return available;
+}
+
+static void LogNgxExtensionOutputs(const char* branch, NVSDK_NGX_Result result, uint32_t* count,
+                                   VkExtensionProperties** properties)
+{
+    LOG_INFO("[VulkanCustomFGDiag] {} branch={} result={:X} countPtr={} propertiesPtr={}", "NGX extension query",
+             branch, static_cast<uint32_t>(result), count != nullptr, properties != nullptr);
+    if (result != NVSDK_NGX_Result_Success || count == nullptr)
+        return;
+
+    LOG_INFO("[VulkanCustomFGDiag] NGX {} output count={}", branch, *count);
+    if (properties == nullptr || *properties == nullptr)
+        return;
+
+    for (uint32_t i = 0; i < *count; ++i)
+        LOG_INFO("[VulkanCustomFGDiag] NGX {} extension[{}]={}", branch, i, (*properties)[i].extensionName);
+}
+
 class ScopedInitVk
 {
   private:
@@ -456,8 +486,13 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
     VkExtensionProperties** OutExtensionProperties)
 {
     LOG_DEBUG("FeatureID: {0}", (UINT) FeatureDiscoveryInfo->FeatureID);
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag();
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] NGX instance-extension query feature={}",
+                 static_cast<uint32_t>(FeatureDiscoveryInfo->FeatureID));
 
-    if (State::Instance().activeFgInput == FGInput::NvngxFG && Nvngx_FG::isVulkanAvailable() &&
+    if (State::Instance().activeFgInput == FGInput::NvngxFG &&
+        IsVulkanAvailableForDiag(diagnosticPath, "instance-extension") &&
         FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration)
     {
         if (OutExtensionCount != nullptr)
@@ -466,6 +501,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
         if (OutExtensionProperties != nullptr)
             *OutExtensionProperties = nullptr;
 
+        if (diagnosticPath)
+            LogNgxExtensionOutputs("custom-fg-short-circuit", NVSDK_NGX_Result_Success, OutExtensionCount,
+                                   OutExtensionProperties);
         return NVSDK_NGX_Result_Success;
     }
 
@@ -476,6 +514,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
         auto result = NVNGXProxy::VULKAN_GetFeatureInstanceExtensionRequirements()(
             FeatureDiscoveryInfo, OutExtensionCount, OutExtensionProperties);
         LOG_INFO("NVNGXProxy::VULKAN_GetFeatureInstanceExtensionRequirements result: {0:X}", (UINT) result);
+
+        if (diagnosticPath)
+            LogNgxExtensionOutputs("original", result, OutExtensionCount, OutExtensionProperties);
 
         if (result == NVSDK_NGX_Result_Success)
         {
@@ -489,15 +530,23 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
     if (NVNGXProxy::NVNGXModule() != nullptr && NVNGXProxy::VULKAN_GetFeatureInstanceExtensionRequirements() != nullptr)
     {
         LOG_INFO("returning original needed extensions");
-        return NVNGXProxy::VULKAN_GetFeatureInstanceExtensionRequirements()(FeatureDiscoveryInfo, OutExtensionCount,
-                                                                            OutExtensionProperties);
+        auto result = NVNGXProxy::VULKAN_GetFeatureInstanceExtensionRequirements()(
+            FeatureDiscoveryInfo, OutExtensionCount, OutExtensionProperties);
+        if (diagnosticPath)
+            LogNgxExtensionOutputs("original", result, OutExtensionCount, OutExtensionProperties);
+        return result;
     }
     else
     {
         LOG_DEBUG("OutExtensionCount != nullptr: {}", OutExtensionCount != nullptr);
 
         if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration)
+        {
+            if (diagnosticPath)
+                LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_FAIL_InvalidParameter, OutExtensionCount,
+                                       OutExtensionProperties);
             return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        }
 
         if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling && OutExtensionCount != nullptr)
         {
@@ -518,6 +567,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
                 *OutExtensionProperties = spoof ? extensions : nullptr;
 
             LOG_INFO("returning {} instance extensions", *OutExtensionCount);
+            if (diagnosticPath)
+                LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_Success, OutExtensionCount, OutExtensionProperties);
             return NVSDK_NGX_Result_Success;
         }
     }
@@ -527,6 +578,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
     if (OutExtensionCount != nullptr)
         *OutExtensionCount = 0;
 
+    if (diagnosticPath)
+        LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_Success, OutExtensionCount, OutExtensionProperties);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -535,10 +588,19 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
     uint32_t* OutExtensionCount, VkExtensionProperties** OutExtensionProperties)
 {
     LOG_DEBUG("FeatureID: {0}", (UINT) FeatureDiscoveryInfo->FeatureID);
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag();
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] NGX device-extension query feature={}",
+                 static_cast<uint32_t>(FeatureDiscoveryInfo->FeatureID));
 
-    if (State::Instance().activeFgInput == FGInput::NvngxFG && Nvngx_FG::isVulkanAvailable() &&
+    if (State::Instance().activeFgInput == FGInput::NvngxFG &&
+        IsVulkanAvailableForDiag(diagnosticPath, "device-extension") &&
         FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration)
     {
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] NGX device-extension branch=custom-fg-short-circuit "
+                     "result={:X} outputs=not-written",
+                     static_cast<uint32_t>(NVSDK_NGX_Result_Success));
         return NVSDK_NGX_Result_Success;
     }
 
@@ -549,6 +611,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
         auto result = NVNGXProxy::VULKAN_GetFeatureDeviceExtensionRequirements()(
             Instance, PhysicalDevice, FeatureDiscoveryInfo, OutExtensionCount, OutExtensionProperties);
         LOG_INFO("NVNGXProxy::VULKAN_GetFeatureDeviceExtensionRequirements result: {0:X}", (UINT) result);
+
+        if (diagnosticPath)
+            LogNgxExtensionOutputs("original", result, OutExtensionCount, OutExtensionProperties);
 
         if (result == NVSDK_NGX_Result_Success)
         {
@@ -562,13 +627,21 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
     if (NVNGXProxy::NVNGXModule() != nullptr && NVNGXProxy::VULKAN_GetFeatureDeviceExtensionRequirements() != nullptr)
     {
         LOG_INFO("returning original needed extensions");
-        return NVNGXProxy::VULKAN_GetFeatureDeviceExtensionRequirements()(
+        auto result = NVNGXProxy::VULKAN_GetFeatureDeviceExtensionRequirements()(
             Instance, PhysicalDevice, FeatureDiscoveryInfo, OutExtensionCount, OutExtensionProperties);
+        if (diagnosticPath)
+            LogNgxExtensionOutputs("original", result, OutExtensionCount, OutExtensionProperties);
+        return result;
     }
     else
     {
         if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration)
+        {
+            if (diagnosticPath)
+                LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_FAIL_InvalidParameter, OutExtensionCount,
+                                       OutExtensionProperties);
             return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        }
 
         LOG_DEBUG("OutExtensionCount != nullptr: {}", OutExtensionCount != nullptr);
 
@@ -588,6 +661,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
                 *OutExtensionProperties = spoof ? extensions : nullptr;
 
             LOG_INFO("returning {} device extensions", *OutExtensionCount);
+            if (diagnosticPath)
+                LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_Success, OutExtensionCount, OutExtensionProperties);
             return NVSDK_NGX_Result_Success;
         }
     }
@@ -597,6 +672,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
     if (OutExtensionCount != nullptr)
         *OutExtensionCount = 0;
 
+    if (diagnosticPath)
+        LogNgxExtensionOutputs("fallback", NVSDK_NGX_Result_Success, OutExtensionCount, OutExtensionProperties);
     return NVSDK_NGX_Result_Success;
 }
 
@@ -639,6 +716,10 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     LOG_DEBUG("for FeatureID: {0}", (int) FeatureDiscoveryInfo->FeatureID);
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag();
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements query feature={}",
+                 static_cast<uint32_t>(FeatureDiscoveryInfo->FeatureID));
 
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_RayReconstruction)
         State::Instance().rrRequested = true;
@@ -649,18 +730,42 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
         customRR != nullptr)
     {
         if (customRR->ngx.VULKAN_GetFeatureRequirements != nullptr)
-            return customRR->ngx.VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
-                                                               OutSupported);
+        {
+            auto result = customRR->ngx.VULKAN_GetFeatureRequirements(VulkanInstance, PhysicalDevice,
+                                                                      FeatureDiscoveryInfo, OutSupported);
+            if (diagnosticPath)
+                LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch=custom-rr result={:X} supported={}",
+                         static_cast<uint32_t>(result),
+                         result == NVSDK_NGX_Result_Success ? static_cast<uint32_t>(OutSupported->FeatureSupported)
+                                                            : UINT32_MAX);
+            return result;
+        }
 
-        return Nvngx_RR::ReportSupported(OutSupported);
+        auto result = Nvngx_RR::ReportSupported(OutSupported);
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch=custom-rr-fallback result={:X} "
+                     "supported={}",
+                     static_cast<uint32_t>(result),
+                     result == NVSDK_NGX_Result_Success ? static_cast<uint32_t>(OutSupported->FeatureSupported)
+                                                        : UINT32_MAX);
+        return result;
     }
 
     // A regular upscaler picked for ray reconstruction
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_RayReconstruction && Nvngx_RR::Offered(API::Vulkan))
-        return Nvngx_RR::ReportSupported(OutSupported);
+    {
+        auto result = Nvngx_RR::ReportSupported(OutSupported);
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch=rr-fallback result={:X} supported={}",
+                     static_cast<uint32_t>(result),
+                     result == NVSDK_NGX_Result_Success ? static_cast<uint32_t>(OutSupported->FeatureSupported)
+                                                        : UINT32_MAX);
+        return result;
+    }
 
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling ||
-        (State::Instance().activeFgInput == FGInput::NvngxFG && Nvngx_FG::isVulkanAvailable() &&
+        (State::Instance().activeFgInput == FGInput::NvngxFG &&
+         IsVulkanAvailableForDiag(diagnosticPath, "feature-requirements") &&
          FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration))
     {
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
@@ -668,6 +773,14 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
 
         // Some old windows 10 os version
         strcpy_s(OutSupported->MinOSVersion, "10.0.10240.16384");
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch={} result={:X} supported={} minArch={} "
+                     "minOS={}",
+                     FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration ? "custom-fg-short-circuit"
+                                                                                          : "fallback",
+                     static_cast<uint32_t>(NVSDK_NGX_Result_Success),
+                     static_cast<uint32_t>(OutSupported->FeatureSupported), OutSupported->MinHWArchitecture,
+                     OutSupported->MinOSVersion);
         return NVSDK_NGX_Result_Success;
     }
 
@@ -681,6 +794,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
                                                                   OutSupported);
         LOG_DEBUG("NVNGXProxy::VULKAN_GetFeatureRequirements result {0:X}", (UINT) result);
 
+        if (diagnosticPath)
+            LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch=original result={:X} supported={}",
+                     static_cast<uint32_t>(result),
+                     result == NVSDK_NGX_Result_Success ? static_cast<uint32_t>(OutSupported->FeatureSupported)
+                                                        : UINT32_MAX);
+
         if (result == NVSDK_NGX_Result_Success)
             LOG_DEBUG("FeatureSupported: {0}", (UINT) OutSupported->FeatureSupported);
 
@@ -693,6 +812,10 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
     }
 
     OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_AdapterUnsupported;
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] NGX feature-requirements branch=fallback result={:X} supported={}",
+                 static_cast<uint32_t>(NVSDK_NGX_Result_FAIL_FeatureNotSupported),
+                 static_cast<uint32_t>(OutSupported->FeatureSupported));
     return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
 }
 

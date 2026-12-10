@@ -60,6 +60,29 @@ static std::unordered_set<uint64_t> _hookedDevices;
 static std::mutex _vkApiVersionMutex;
 static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
 static std::unordered_map<VkPhysicalDevice, VkInstance> _physicalDeviceInstances;
+static std::mutex _createdQueueCountsMutex;
+static std::unordered_map<VkDevice, std::unordered_map<uint32_t, uint32_t>> _createdQueueCounts;
+struct AddedGraphicsQueueInfo
+{
+    uint32_t family = UINT32_MAX;
+    uint32_t index = UINT32_MAX;
+};
+static std::mutex _addedGraphicsQueuesMutex;
+static std::unordered_map<VkDevice, AddedGraphicsQueueInfo> _addedGraphicsQueues;
+static std::mutex _queueGetFunctionsMutex;
+static std::unordered_map<VkDevice, PFN_vkGetDeviceQueue> _getDeviceQueueFunctions;
+static std::unordered_map<VkDevice, PFN_vkGetDeviceQueue2> _getDeviceQueue2Functions;
+static PFN_vkGetDeviceQueue _instanceGetDeviceQueueFunction = nullptr;
+static PFN_vkGetDeviceQueue2 _instanceGetDeviceQueue2Function = nullptr;
+static std::mutex _diagPresentLogMutex;
+static VkQueue _lastDiagPresentQueue = VK_NULL_HANDLE;
+static uint32_t _diagPresentLogCount = 0;
+static uint32_t _diagPresentQueueChangeLogCount = 0;
+static bool _diagPresentLoggedFgActive = false;
+static std::mutex _diagQueueGetLogMutex;
+static uint32_t _diagQueueGetLogCount = 0;
+static std::mutex _diagSwapchainRouteLogMutex;
+static uint32_t _diagSwapchainRouteLogCount = 0;
 
 static std::mutex _surfaceWindowsMutex;
 static std::unordered_map<VkSurfaceKHR, HWND> _surfaceWindows;
@@ -90,6 +113,7 @@ static PFN_vkEnumeratePhysicalDeviceGroupsKHR o_vkEnumeratePhysicalDeviceGroupsK
 
 // Those aren't hooked, just grabbed for use
 static PFN_vkGetPhysicalDeviceFeatures2 o_vkGetPhysicalDeviceFeatures2 = nullptr;
+static PFN_vkGetPhysicalDeviceQueueFamilyProperties o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
 PFN_vkCreateSemaphore VulkanHooks::o_vkCreateSemaphore = nullptr;
 PFN_vkAntiLagUpdateAMD VulkanHooks::o_vkAntiLagUpdateAMD = nullptr;
 
@@ -98,6 +122,33 @@ static VkDevice _lowLatency2Device = VK_NULL_HANDLE;
 
 // Device with VK_KHR/EXT_present_mode_fifo_latest_ready, the override can only use the mode on it
 static VkDevice _fifoLatestReadyDevice = VK_NULL_HANDLE;
+
+bool VulkanHooks::CreatedQueueCount(VkDevice device, uint32_t queueFamily, uint32_t& count)
+{
+    std::scoped_lock lock(_createdQueueCountsMutex);
+    const auto deviceIt = _createdQueueCounts.find(device);
+    if (deviceIt == _createdQueueCounts.end())
+        return false;
+
+    const auto familyIt = deviceIt->second.find(queueFamily);
+    if (familyIt == deviceIt->second.end())
+        return false;
+
+    count = familyIt->second;
+    return true;
+}
+
+bool VulkanHooks::AddedGraphicsQueue(VkDevice device, uint32_t& queueFamily, uint32_t& queueIndex)
+{
+    std::scoped_lock lock(_addedGraphicsQueuesMutex);
+    const auto it = _addedGraphicsQueues.find(device);
+    if (it == _addedGraphicsQueues.end())
+        return false;
+
+    queueFamily = it->second.family;
+    queueIndex = it->second.index;
+    return true;
+}
 
 // The game's swapchain, its presents ask the game to recreate it when the present mode override changes
 static VkSwapchainKHR _gameSwapchain = VK_NULL_HANDLE;
@@ -163,11 +214,43 @@ static bool ForgetPassThroughSwapchain(VkDevice device, VkSwapchainKHR swapchain
 
 // OptiScaler's Streamline calls the driver's swapchain functions directly. Overlays like RTSS hook the same ones on top
 // of OptiScaler, through them its calls, also those from its own present thread, would look like the game's.
+static bool IsIntelCustomNvngxFgVulkanDiag();
+
 static PFN_vkVoidFunction StreamlineSwapchainFunction(const char* pName, void* returnAddress)
 {
     auto func = VulkanHooks::OriginalSwapchainFunction(pName);
 
-    if (func == nullptr || !State::Instance().IsOptiStreamlineModule(Util::GetCallerModule(returnAddress)))
+    if (func == nullptr)
+    {
+        if (IsIntelCustomNvngxFgVulkanDiag() && pName != nullptr && std::strcmp(pName, "vkQueuePresentKHR") == 0)
+        {
+            bool logRoute = false;
+            {
+                std::scoped_lock lock(_diagSwapchainRouteLogMutex);
+                logRoute = _diagSwapchainRouteLogCount++ < 16;
+            }
+            if (logRoute)
+                LOG_INFO("[VulkanCustomFGDiag] StreamlineSwapchainFunction name={} caller={} route=unavailable", pName,
+                         Util::WhoIsTheCaller(returnAddress));
+        }
+        return nullptr;
+    }
+
+    const bool streamlineCaller = State::Instance().IsOptiStreamlineModule(Util::GetCallerModule(returnAddress));
+    if (IsIntelCustomNvngxFgVulkanDiag() && pName != nullptr && std::strcmp(pName, "vkQueuePresentKHR") == 0)
+    {
+        bool logRoute = false;
+        {
+            std::scoped_lock lock(_diagSwapchainRouteLogMutex);
+            logRoute = _diagSwapchainRouteLogCount++ < 16;
+        }
+        if (logRoute)
+            LOG_INFO("[VulkanCustomFGDiag] StreamlineSwapchainFunction name={} caller={} route={}", pName,
+                     Util::WhoIsTheCaller(returnAddress),
+                     streamlineCaller ? "FGOutputQueuePresent" : "continue_hook_chain");
+    }
+
+    if (!streamlineCaller)
         return nullptr;
 
     return func;
@@ -210,6 +293,117 @@ static void hkvkSetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount, cons
 static VkResult hkvkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
 static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain,
                                        const VkPresentWait2InfoKHR* pPresentWait2Info);
+
+static bool IsCustomNvngxFgVulkanDiag()
+{
+    const auto& state = State::Instance();
+    return state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom;
+}
+
+static bool IsIntelCustomNvngxFgVulkanDiag()
+{
+    return IsCustomNvngxFgVulkanDiag() && IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel;
+}
+
+static bool ShouldLogVulkanCustomFgPresent(VkQueue queue, bool fgActive)
+{
+    std::scoped_lock lock(_diagPresentLogMutex);
+    const bool firstPresent = _diagPresentLogCount < 8;
+    const bool queueChanged = queue != _lastDiagPresentQueue && _diagPresentQueueChangeLogCount < 8;
+    const bool fgActivated = fgActive && !_diagPresentLoggedFgActive;
+    if (firstPresent)
+        _diagPresentLogCount++;
+    else if (queueChanged)
+        _diagPresentQueueChangeLogCount++;
+
+    _diagPresentLoggedFgActive |= fgActive;
+    _lastDiagPresentQueue = queue;
+    return firstPresent || queueChanged || fgActivated;
+}
+
+static bool ShouldLogVulkanCustomFgQueueGet()
+{
+    std::scoped_lock lock(_diagQueueGetLogMutex);
+    if (_diagQueueGetLogCount >= 64)
+        return false;
+
+    _diagQueueGetLogCount++;
+    return true;
+}
+
+static const char* GetVkDiagCallerKind(const std::string& caller)
+{
+    auto lowerCaller = caller;
+    to_lower_in_place(lowerCaller);
+    if (lowerCaller == "sl.interposer.dll")
+        return "sl.interposer";
+    auto gameExe = State::Instance().gameExe;
+    to_lower_in_place(gameExe);
+    if (!gameExe.empty() && lowerCaller == gameExe)
+        return "game";
+    return "other";
+}
+
+static PFN_vkGetDeviceQueue GetOriginalGetDeviceQueue(VkDevice device)
+{
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        if (const auto it = _getDeviceQueueFunctions.find(device); it != _getDeviceQueueFunctions.end())
+            return it->second;
+        if (_instanceGetDeviceQueueFunction != nullptr)
+            return _instanceGetDeviceQueueFunction;
+    }
+
+    return (PFN_vkGetDeviceQueue) VulkanHooks::GetDeviceProcAddr(device, "vkGetDeviceQueue");
+}
+
+static PFN_vkGetDeviceQueue2 GetOriginalGetDeviceQueue2(VkDevice device)
+{
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        if (const auto it = _getDeviceQueue2Functions.find(device); it != _getDeviceQueue2Functions.end())
+            return it->second;
+        if (_instanceGetDeviceQueue2Function != nullptr)
+            return _instanceGetDeviceQueue2Function;
+    }
+
+    return (PFN_vkGetDeviceQueue2) VulkanHooks::GetDeviceProcAddr(device, "vkGetDeviceQueue2");
+}
+
+VALIDATE_HOOK(hkvkGetDeviceQueue, PFN_vkGetDeviceQueue)
+static void hkvkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue)
+{
+    auto getDeviceQueue = GetOriginalGetDeviceQueue(device);
+    if (getDeviceQueue == nullptr)
+        return;
+
+    getDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
+    if (IsIntelCustomNvngxFgVulkanDiag() && ShouldLogVulkanCustomFgQueueGet())
+    {
+        const auto caller = Util::WhoIsTheCaller(_ReturnAddress());
+        LOG_INFO("[VulkanCustomFGDiag] getQueue caller={} device={:X} family={} index={} queue={:X}", caller,
+                 reinterpret_cast<uintptr_t>(device), queueFamilyIndex, queueIndex,
+                 pQueue != nullptr ? reinterpret_cast<uintptr_t>(*pQueue) : 0);
+    }
+}
+
+VALIDATE_HOOK(hkvkGetDeviceQueue2, PFN_vkGetDeviceQueue2)
+static void hkvkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue)
+{
+    auto getDeviceQueue2 = GetOriginalGetDeviceQueue2(device);
+    if (getDeviceQueue2 == nullptr)
+        return;
+
+    getDeviceQueue2(device, pQueueInfo, pQueue);
+    if (IsIntelCustomNvngxFgVulkanDiag() && ShouldLogVulkanCustomFgQueueGet())
+    {
+        const auto caller = Util::WhoIsTheCaller(_ReturnAddress());
+        LOG_INFO("[VulkanCustomFGDiag] getQueue2 caller={} device={:X} family={} index={} flags={:X} queue={:X}",
+                 caller, reinterpret_cast<uintptr_t>(device), pQueueInfo != nullptr ? pQueueInfo->queueFamilyIndex : 0,
+                 pQueueInfo != nullptr ? pQueueInfo->queueIndex : 0, pQueueInfo != nullptr ? pQueueInfo->flags : 0,
+                 pQueue != nullptr ? reinterpret_cast<uintptr_t>(*pQueue) : 0);
+    }
+}
 
 // Swapchain calls coming from dxvk/vkd3d-proton's DXGI based modules
 // For those the menu is drawn on the DXGI swapchain instead
@@ -504,6 +698,37 @@ static uint32_t GetPhysicalDeviceApiVersion(VkPhysicalDevice physicalDevice, VkI
     return 0;
 }
 
+static bool IsIntelPhysicalDevice(VkPhysicalDevice physicalDevice, VkInstance instance)
+{
+    if (instance == VK_NULL_HANDLE || o_vkGetInstanceProcAddr == nullptr)
+        return false;
+
+    auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        o_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+    if (getProperties2 == nullptr)
+    {
+        getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            o_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    }
+    if (getProperties2 == nullptr)
+        return false;
+
+    VkPhysicalDeviceIDProperties idProperties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 properties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    properties.pNext = &idProperties;
+    getProperties2(physicalDevice, &properties);
+
+    if (idProperties.deviceLUIDValid != VK_TRUE)
+        return false;
+
+    LUID physicalDeviceLuid {};
+    memcpy(&physicalDeviceLuid, idProperties.deviceLUID, sizeof(physicalDeviceLuid));
+    const auto gpus = IdentifyGpu::getAllGpus();
+    return std::ranges::any_of(
+        gpus, [&](const GpuInformation& gpu)
+        { return gpu.vendorId == VendorId::Intel && IsEqualLUID(physicalDeviceLuid, gpu.luid); });
+}
+
 static void UntrackInstance(VkInstance instance)
 {
     std::scoped_lock lock(_vkApiVersionMutex);
@@ -688,6 +913,20 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
     // Objects created on the device have to go before it
     if (device != VK_NULL_HANDLE)
     {
+        {
+            std::scoped_lock lock(_createdQueueCountsMutex);
+            _createdQueueCounts.erase(device);
+        }
+        {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.erase(device);
+        }
+        {
+            std::scoped_lock lock(_queueGetFunctionsMutex);
+            _getDeviceQueueFunctions.erase(device);
+            _getDeviceQueue2Functions.erase(device);
+        }
+
         MenuOverlayVk::ReleaseDevice(device);
         DeferredRelease::ReleaseOwner((uint64_t) device);
 
@@ -724,6 +963,28 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
                                  const VkAllocationCallbacks* pAllocator, VkDevice* pDevice)
 {
     LOG_FUNC();
+
+    void* returnAddress = _ReturnAddress();
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag();
+    if (diagnosticPath)
+    {
+        const auto caller = Util::WhoIsTheCaller(returnAddress);
+        LOG_INFO("[VulkanCustomFGDiag] vkCreateDevice entry callerKind={} caller={} physicalDevice={:X} "
+                 "queueInfos={} extensions={} skipHooks={} creatingD3DDevice={}",
+                 GetVkDiagCallerKind(caller), caller, reinterpret_cast<uintptr_t>(physicalDevice),
+                 pCreateInfo != nullptr ? pCreateInfo->queueCreateInfoCount : 0,
+                 pCreateInfo != nullptr ? pCreateInfo->enabledExtensionCount : 0, State::Instance().vulkanSkipHooks,
+                 State::Instance().creatingD3DDevice);
+        if (pCreateInfo != nullptr && pCreateInfo->pQueueCreateInfos != nullptr)
+        {
+            for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+            {
+                const auto& queue = pCreateInfo->pQueueCreateInfos[i];
+                LOG_INFO("[VulkanCustomFGDiag] requested queue[{}] family={} count={}", i, queue.queueFamilyIndex,
+                         queue.queueCount);
+            }
+        }
+    }
 
     VkDeviceCreateInfo localCreateInfo {};
     memcpy(&localCreateInfo, pCreateInfo, sizeof(VkDeviceCreateInfo));
@@ -778,6 +1039,176 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
         }
     }
 
+    const VkDeviceCreateInfo preparedCreateInfo = localCreateInfo;
+    std::vector<VkDeviceQueueCreateInfo> experimentQueueInfos;
+    std::vector<std::vector<float>> experimentQueuePriorities;
+    bool appendGraphicsQueue = false;
+    bool addedGraphicsQueueCreated = false;
+    uint32_t experimentGraphicsFamily = UINT32_MAX;
+    uint32_t experimentGraphicsIndex = UINT32_MAX;
+    uint32_t supportedCount = 0;
+    uint32_t requestedCount = 0;
+    uint32_t preparedCount = 0;
+
+    if (diagnosticPath && IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        std::string skipReason;
+
+        if (State::Instance().creatingD3DDevice)
+            skipReason = "d3d_device_creation";
+        else if (State::Instance().vulkanSkipHooks)
+            skipReason = "vulkan_hooks_skipped";
+        else if (StreamlineProxy::IsInitializing())
+            skipReason = "internal_streamline_device";
+        else if (IsDxgiBackedCaller(returnAddress))
+            skipReason = "dxgi_backed_device";
+        else if (fg == nullptr)
+            skipReason = "frame_generation_feature_unavailable";
+        else if (!IsIntelPhysicalDevice(physicalDevice, physicalDeviceInstance))
+            skipReason = "physical_device_not_confirmed_as_intel";
+        else if (o_vkGetPhysicalDeviceQueueFamilyProperties == nullptr)
+            skipReason = "queue_family_properties_function_unavailable";
+        else if (pCreateInfo == nullptr || pCreateInfo->pQueueCreateInfos == nullptr ||
+                 pCreateInfo->queueCreateInfoCount == 0)
+            skipReason = "original_queue_request_unavailable";
+        else
+        {
+            uint32_t familyCount = 0;
+            o_vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+            if (familyCount == 0)
+                skipReason = "queue_family_properties_empty";
+            else
+            {
+                std::vector<VkQueueFamilyProperties> familyProperties(familyCount);
+                uint32_t queriedFamilyCount = familyCount;
+                o_vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queriedFamilyCount,
+                                                           familyProperties.data());
+                if (queriedFamilyCount == 0 || queriedFamilyCount > familyCount)
+                    skipReason = "queue_family_properties_query_invalid";
+                else
+                {
+                    familyProperties.resize(queriedFamilyCount);
+                    struct GraphicsFamilyRequest
+                    {
+                        uint32_t family;
+                        uint32_t queueCount;
+                    };
+                    std::vector<GraphicsFamilyRequest> graphicsRequests;
+
+                    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+                    {
+                        const auto& request = pCreateInfo->pQueueCreateInfos[i];
+                        if (request.flags != 0 || request.queueCount == 0 ||
+                            request.queueFamilyIndex >= familyProperties.size() ||
+                            (familyProperties[request.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0)
+                            continue;
+
+                        LOG_INFO("[VulkanCustomFGDiag] graphics queue candidate family={} flags={:X} supported={} "
+                                 "originalRequested={}",
+                                 request.queueFamilyIndex, familyProperties[request.queueFamilyIndex].queueFlags,
+                                 familyProperties[request.queueFamilyIndex].queueCount, request.queueCount);
+                        graphicsRequests.push_back({ request.queueFamilyIndex, request.queueCount });
+                    }
+
+                    if (graphicsRequests.empty())
+                        skipReason = "no_requested_unprotected_graphics_family";
+                    else if (graphicsRequests.size() != 1)
+                        skipReason = "ambiguous_requested_graphics_families";
+                    else
+                    {
+                        const auto& request = graphicsRequests.front();
+                        experimentGraphicsFamily = request.family;
+                        requestedCount = request.queueCount;
+                        supportedCount = familyProperties[request.family].queueCount;
+
+                        size_t preparedQueueInfoIndex = std::numeric_limits<size_t>::max();
+                        for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                        {
+                            const auto& preparedQueue = localCreateInfo.pQueueCreateInfos[i];
+                            if (preparedQueue.queueFamilyIndex != request.family || preparedQueue.flags != 0)
+                                continue;
+                            if (preparedQueueInfoIndex != std::numeric_limits<size_t>::max())
+                            {
+                                preparedQueueInfoIndex = std::numeric_limits<size_t>::max();
+                                skipReason = "ambiguous_prepared_graphics_queue_info";
+                                break;
+                            }
+                            preparedQueueInfoIndex = i;
+                            preparedCount = preparedQueue.queueCount;
+                        }
+
+                        if (skipReason.empty() && preparedQueueInfoIndex == std::numeric_limits<size_t>::max())
+                            skipReason = "prepared_graphics_queue_info_unavailable";
+                        else if (skipReason.empty() && preparedCount > requestedCount)
+                            skipReason = "required_separate_queue_already_prepared";
+                        else if (skipReason.empty() && preparedCount != requestedCount)
+                            skipReason = "prepared_queue_count_differs_from_original";
+                        else if (skipReason.empty() && requestedCount >= 2)
+                            skipReason = "required_separate_queue_already_requested";
+                        else if (skipReason.empty() && requestedCount != 1)
+                            skipReason = "host_graphics_queue_count_not_one";
+                        else if (skipReason.empty() && preparedCount >= supportedCount)
+                            skipReason = "no_unused_graphics_queue_capacity";
+                        else if (skipReason.empty())
+                        {
+                            bool prioritiesValid = true;
+                            for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                            {
+                                const auto& queueInfo = localCreateInfo.pQueueCreateInfos[i];
+                                if (queueInfo.queueCount == 0 || queueInfo.pQueuePriorities == nullptr)
+                                {
+                                    prioritiesValid = false;
+                                    break;
+                                }
+                            }
+
+                            if (!prioritiesValid)
+                                skipReason = "queue_priorities_unavailable_for_owned_copy";
+                            else
+                            {
+                                experimentQueueInfos.assign(localCreateInfo.pQueueCreateInfos,
+                                                            localCreateInfo.pQueueCreateInfos +
+                                                                localCreateInfo.queueCreateInfoCount);
+                                experimentQueuePriorities.resize(localCreateInfo.queueCreateInfoCount);
+                                for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                                {
+                                    const auto& queueInfo = localCreateInfo.pQueueCreateInfos[i];
+                                    experimentQueuePriorities[i].assign(
+                                        queueInfo.pQueuePriorities, queueInfo.pQueuePriorities + queueInfo.queueCount);
+                                }
+
+                                experimentQueuePriorities[preparedQueueInfoIndex].push_back(1.0f);
+                                experimentQueueInfos[preparedQueueInfoIndex].queueCount++;
+                                for (uint32_t i = 0; i < experimentQueueInfos.size(); ++i)
+                                    experimentQueueInfos[i].pQueuePriorities = experimentQueuePriorities[i].data();
+
+                                experimentGraphicsIndex = preparedCount;
+                                localCreateInfo.queueCreateInfoCount =
+                                    static_cast<uint32_t>(experimentQueueInfos.size());
+                                localCreateInfo.pQueueCreateInfos = experimentQueueInfos.data();
+                                appendGraphicsQueue = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (appendGraphicsQueue)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue experiment case=A reason=append_one family={} "
+                     "supported={} originalRequested={} preparedBefore={} preparedAfter={} addedIndex={}",
+                     experimentGraphicsFamily, supportedCount, requestedCount, preparedCount, preparedCount + 1,
+                     experimentGraphicsIndex);
+        }
+        else
+        {
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue experiment case=B reason={} family={} supported={} "
+                     "originalRequested={} prepared={}",
+                     skipReason, experimentGraphicsFamily, supportedCount, requestedCount, preparedCount);
+        }
+    }
+
     VkResult result;
     bool timelineSemaphoresEnabled = false;
     bool antiLagFeatureEnabled = false;
@@ -805,8 +1236,60 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
             }
         }
 
-        result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+        if (diagnosticPath)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] effective vkCreateDevice queues={} extensions={} skipHooks={} "
+                     "creatingD3DDevice={}",
+                     localCreateInfo.queueCreateInfoCount, localCreateInfo.enabledExtensionCount,
+                     State::Instance().vulkanSkipHooks, State::Instance().creatingD3DDevice);
+            if (localCreateInfo.pQueueCreateInfos != nullptr)
+            {
+                for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                {
+                    const auto& queue = localCreateInfo.pQueueCreateInfos[i];
+                    LOG_INFO("[VulkanCustomFGDiag] effective queue[{}] family={} count={}", i, queue.queueFamilyIndex,
+                             queue.queueCount);
+                }
+            }
+        }
+
+        if (appendGraphicsQueue)
+        {
+            result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue append vkCreateDevice result={:X} device={:X}",
+                     static_cast<uint32_t>(result),
+                     result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
+
+            if (result == VK_SUCCESS)
+                addedGraphicsQueueCreated = true;
+            else if (pDevice != nullptr)
+            {
+                *pDevice = VK_NULL_HANDLE;
+                localCreateInfo.queueCreateInfoCount = preparedCreateInfo.queueCreateInfoCount;
+                localCreateInfo.pQueueCreateInfos = preparedCreateInfo.pQueueCreateInfos;
+                LOG_WARN("[VulkanCustomFGDiag] graphics queue append failed; retrying once with prepared queue request "
+                         "family={} supported={} originalRequested={} prepared={}",
+                         experimentGraphicsFamily, supportedCount, requestedCount, preparedCount);
+                result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+                LOG_INFO("[VulkanCustomFGDiag] prepared queue fallback vkCreateDevice result={:X} device={:X}",
+                         static_cast<uint32_t>(result),
+                         result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
+            }
+            else
+            {
+                LOG_WARN(
+                    "[VulkanCustomFGDiag] graphics queue append failed and no output VkDevice pointer was supplied; "
+                    "prepared queue fallback skipped result={:X}",
+                    static_cast<uint32_t>(result));
+            }
+        }
+        else
+            result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
     }
+
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] vkCreateDevice result={:X} device={:X}", static_cast<uint32_t>(result),
+                 result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
 
     if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
         std::ranges::any_of(std::span(localCreateInfo.ppEnabledExtensionNames, localCreateInfo.enabledExtensionCount),
@@ -817,6 +1300,29 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
                             }))
     {
         _fifoLatestReadyDevice = *pDevice;
+    }
+
+    if (result == VK_SUCCESS && pDevice != nullptr && *pDevice != VK_NULL_HANDLE && diagnosticPath &&
+        IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        std::unordered_map<uint32_t, uint32_t> queueCounts;
+        if (localCreateInfo.pQueueCreateInfos != nullptr)
+        {
+            for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+            {
+                const auto& queue = localCreateInfo.pQueueCreateInfos[i];
+                queueCounts[queue.queueFamilyIndex] = queue.queueCount;
+            }
+        }
+
+        std::scoped_lock lock(_createdQueueCountsMutex);
+        _createdQueueCounts[*pDevice] = std::move(queueCounts);
+    }
+
+    if (result == VK_SUCCESS && pDevice != nullptr && *pDevice != VK_NULL_HANDLE && addedGraphicsQueueCreated)
+    {
+        std::scoped_lock lock(_addedGraphicsQueuesMutex);
+        _addedGraphicsQueues[*pDevice] = { experimentGraphicsFamily, experimentGraphicsIndex };
     }
 
     if (result == VK_SUCCESS)
@@ -929,6 +1435,32 @@ VALIDATE_HOOK(hkvkQueuePresentKHR, PFN_vkQueuePresentKHR)
 static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
 {
     auto fg = State::Instance().currentVkFG;
+
+    if (IsIntelCustomNvngxFgVulkanDiag())
+    {
+        const bool fgActive = fg != nullptr && fg->IsActive() && !fg->IsPaused();
+        if (ShouldLogVulkanCustomFgPresent(queue, fgActive))
+        {
+            const bool fromFgOutput = FromFGOutput(_ReturnAddress());
+            const bool fgOwnedQueue = fg != nullptr && fg->OwnsQueue(queue);
+            const bool passThrough = IsPassThroughPresent(pPresentInfo);
+            const char* route = fromFgOutput || fgOwnedQueue ? "fg_output_forward"
+                                : passThrough                ? "passthrough_forward"
+                                                             : "game_present_path";
+            const auto caller = Util::WhoIsTheCaller(_ReturnAddress());
+            const auto swapchain =
+                pPresentInfo != nullptr && pPresentInfo->swapchainCount > 0 && pPresentInfo->pSwapchains != nullptr
+                    ? reinterpret_cast<uintptr_t>(pPresentInfo->pSwapchains[0])
+                    : 0;
+            LOG_INFO("[VulkanCustomFGDiag] queuePresent caller={} route={} queue={:X} swapchain={:X} "
+                     "swapchainCount={} waitSemaphoreCount={} fromFgOutput={} fgOwnedQueue={} passThrough={} "
+                     "fgActive={}",
+                     caller, route, reinterpret_cast<uintptr_t>(queue), swapchain,
+                     pPresentInfo != nullptr ? pPresentInfo->swapchainCount : 0,
+                     pPresentInfo != nullptr ? pPresentInfo->waitSemaphoreCount : 0, fromFgOutput, fgOwnedQueue,
+                     passThrough, fgActive);
+        }
+    }
 
     // FFX presents the real swapchain from its own queue
     if (FromFGOutput(_ReturnAddress()) || (fg != nullptr && fg->OwnsQueue(queue)))
@@ -1404,7 +1936,17 @@ static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain
 VALIDATE_HOOK(hkvkGetInstanceProcAddr, PFN_vkGetInstanceProcAddr)
 PFN_vkVoidFunction hkvkGetInstanceProcAddr(VkInstance instance, const char* pName)
 {
+    void* returnAddress = _ReturnAddress();
+    const bool diagnosticLookup =
+        IsCustomNvngxFgVulkanDiag() && pName != nullptr && std::strcmp(pName, "vkCreateDevice") == 0;
+    const auto caller = diagnosticLookup ? Util::WhoIsTheCaller(returnAddress) : std::string {};
     auto orgFunc = o_vkGetInstanceProcAddr(instance, pName);
+
+    if (diagnosticLookup)
+        LOG_INFO("[VulkanCustomFGDiag] vkGetInstanceProcAddr name=vkCreateDevice callerKind={} caller={} "
+                 "original={:X} route={}",
+                 GetVkDiagCallerKind(caller), caller, reinterpret_cast<uintptr_t>(orgFunc),
+                 orgFunc != VK_NULL_HANDLE ? "OptiScaler.hkvkCreateDevice" : "null");
 
     if (orgFunc == VK_NULL_HANDLE)
         return VK_NULL_HANDLE;
@@ -1458,6 +2000,18 @@ PFN_vkVoidFunction hkvkGetInstanceProcAddr(VkInstance instance, const char* pNam
     else if (procName == std::string("vkDestroyDevice") && o_vkDestroyDevice != nullptr)
     {
         return (PFN_vkVoidFunction) hkvkDestroyDevice;
+    }
+    else if (procName == std::string("vkGetDeviceQueue") && IsIntelCustomNvngxFgVulkanDiag())
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        _instanceGetDeviceQueueFunction = (PFN_vkGetDeviceQueue) orgFunc;
+        return (PFN_vkVoidFunction) hkvkGetDeviceQueue;
+    }
+    else if (procName == std::string("vkGetDeviceQueue2") && IsIntelCustomNvngxFgVulkanDiag())
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        _instanceGetDeviceQueue2Function = (PFN_vkGetDeviceQueue2) orgFunc;
+        return (PFN_vkVoidFunction) hkvkGetDeviceQueue2;
     }
 
     if (auto direct = StreamlineSwapchainFunction(pName, _ReturnAddress()))
@@ -1527,6 +2081,18 @@ PFN_vkVoidFunction hkvkGetDeviceProcAddr(VkDevice device, const char* pName)
     else if (procName == std::string("vkDestroyDevice") && o_vkDestroyDevice != nullptr)
     {
         return (PFN_vkVoidFunction) hkvkDestroyDevice;
+    }
+    else if (procName == std::string("vkGetDeviceQueue") && IsIntelCustomNvngxFgVulkanDiag())
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        _getDeviceQueueFunctions[device] = (PFN_vkGetDeviceQueue) orgFunc;
+        return (PFN_vkVoidFunction) hkvkGetDeviceQueue;
+    }
+    else if (procName == std::string("vkGetDeviceQueue2") && IsIntelCustomNvngxFgVulkanDiag())
+    {
+        std::scoped_lock lock(_queueGetFunctionsMutex);
+        _getDeviceQueue2Functions[device] = (PFN_vkGetDeviceQueue2) orgFunc;
+        return (PFN_vkVoidFunction) hkvkGetDeviceQueue2;
     }
     else if (procName == std::string("vkUpdateFfxApiProviderAMD"))
     {
@@ -1700,6 +2266,9 @@ void VulkanHooks::Hook(HMODULE vulkan1)
     address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkGetPhysicalDeviceFeatures2");
     o_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2) address;
 
+    address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkGetPhysicalDeviceQueueFamilyProperties");
+    o_vkGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties) address;
+
     address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkCreateSemaphore");
     o_vkCreateSemaphore = (PFN_vkCreateSemaphore) address;
 
@@ -1753,7 +2322,20 @@ void VulkanHooks::Hook(HMODULE vulkan1)
         o_vkEnumeratePhysicalDeviceGroups = nullptr;
         o_vkEnumeratePhysicalDeviceGroupsKHR = nullptr;
         o_vkCreateWin32SurfaceKHR = nullptr;
+        o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
         // o_vkCmdPipelineBarrier = nullptr;
+
+        {
+            std::scoped_lock lock(_queueGetFunctionsMutex);
+            _getDeviceQueueFunctions.clear();
+            _getDeviceQueue2Functions.clear();
+            _instanceGetDeviceQueueFunction = nullptr;
+            _instanceGetDeviceQueue2Function = nullptr;
+        }
+        {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.clear();
+        }
 
         std::scoped_lock lock(_vkApiVersionMutex);
         _instanceApiVersions.clear();
@@ -1846,7 +2428,20 @@ void VulkanHooks::Unhook()
         o_vkEnumeratePhysicalDeviceGroups = nullptr;
         o_vkEnumeratePhysicalDeviceGroupsKHR = nullptr;
         o_vkCreateWin32SurfaceKHR = nullptr;
+        o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
         // o_vkCmdPipelineBarrier = nullptr;
+
+        {
+            std::scoped_lock lock(_queueGetFunctionsMutex);
+            _getDeviceQueueFunctions.clear();
+            _getDeviceQueue2Functions.clear();
+            _instanceGetDeviceQueueFunction = nullptr;
+            _instanceGetDeviceQueue2Function = nullptr;
+        }
+        {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.clear();
+        }
 
         std::scoped_lock lock(_vkApiVersionMutex);
         _instanceApiVersions.clear();
