@@ -1436,6 +1436,16 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
             configJson["external"]["vk"]["device"]["1.3_features"].clear();
     }
 
+    const auto& state = State::Instance();
+    if (renderApiKnown && renderApi == sl::RenderAPI::eVulkan && primaryGpu.vendorId == VendorId::Intel &&
+        state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom)
+    {
+        if (configJson.contains("/external/vk/device/queues/compute/count"_json_pointer))
+            configJson["external"]["vk"]["device"]["queues"]["compute"]["count"] = 0;
+        if (configJson.contains("/external/vk/device/queues/graphics/count"_json_pointer))
+            configJson["external"]["vk"]["device"]["queues"]["graphics"]["count"] = 0;
+    }
+
     PatchSL1PluginJson(configJson);
 
     if (diagnosticPath)
