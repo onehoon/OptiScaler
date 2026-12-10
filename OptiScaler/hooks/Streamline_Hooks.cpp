@@ -1459,7 +1459,7 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
         state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom)
     {
         if (configJson.contains("/external/vk/device/queues/compute/count"_json_pointer))
-            configJson["external"]["vk"]["device"]["queues"]["compute"]["count"] = 0;
+            configJson["external"]["vk"]["device"]["queues"]["compute"]["count"] = 2;
         if (configJson.contains("/external/vk/device/queues/graphics/count"_json_pointer))
             configJson["external"]["vk"]["device"]["queues"]["graphics"]["count"] = 0;
     }
