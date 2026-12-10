@@ -7,6 +7,8 @@
 #include <sl_dlss.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
+#include <vulkan/vulkan.h>
+#include <sl_helpers_vk.h>
 
 #include "include/sl.param/parameters.h"
 
@@ -257,6 +259,7 @@ class StreamlineHooks
     static PFN_slGetPluginFunction slotDetour(SlPlugin plugin, size_t index);
 
     inline static sl::RenderAPI renderApi = sl::RenderAPI::eCount;
+    inline static bool renderApiKnown = false;
     inline static std::mutex setConstantsMutex {};
 
     // System caps
@@ -283,6 +286,11 @@ class StreamlineHooks
     inline static decltype(&slGetFeatureRequirements) o_slGetFeatureRequirements = nullptr;
     inline static decltype(&slGetFeatureVersion) o_slGetFeatureVersion = nullptr;
     inline static decltype(&slGetFeatureFunction) o_slGetFeatureFunction = nullptr;
+    inline static decltype(&slSetVulkanInfo) o_slSetVulkanInfo = nullptr;
+    inline static bool diagnosticIsFeatureSupportedAttached = false;
+    inline static bool diagnosticGetFeatureRequirementsAttached = false;
+    inline static bool diagnosticSetVulkanInfoAttached = false;
+    inline static bool diagnosticObserverCandidate = false;
     inline static decltype(&slSetFeatureLoaded) o_slSetFeatureLoaded = nullptr;
 
     inline static decltype(&sl1::slInit) o_slInit_sl1 = nullptr;
@@ -299,6 +307,7 @@ class StreamlineHooks
     static sl::Result hkslGetFeatureRequirements(sl::Feature feature, sl::FeatureRequirements& requirements);
     static sl::Result hkslGetFeatureVersion(sl::Feature feature, sl::FeatureVersion& version);
     static sl::Result hkslGetFeatureFunction(sl::Feature feature, const char* functionName, void*& function);
+    static sl::Result hkslSetVulkanInfo(const sl::VulkanInfo& info);
     static sl::Result hkslSetFeatureLoaded(sl::Feature feature, bool loaded);
     static bool hkslInit_sl1(const sl1::Preferences& pref, int applicationId);
     static bool hkslSetTag_sl1(const sl1::Resource* resource, sl1::BufferType tag, uint32_t id,

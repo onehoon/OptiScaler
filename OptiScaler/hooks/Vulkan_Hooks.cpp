@@ -211,6 +211,25 @@ static VkResult hkvkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain,
 static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain,
                                        const VkPresentWait2InfoKHR* pPresentWait2Info);
 
+static bool IsCustomNvngxFgVulkanDiag()
+{
+    const auto& state = State::Instance();
+    return state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom;
+}
+
+static const char* GetVkDiagCallerKind(const std::string& caller)
+{
+    auto lowerCaller = caller;
+    to_lower_in_place(lowerCaller);
+    if (lowerCaller == "sl.interposer.dll")
+        return "sl.interposer";
+    auto gameExe = State::Instance().gameExe;
+    to_lower_in_place(gameExe);
+    if (!gameExe.empty() && lowerCaller == gameExe)
+        return "game";
+    return "other";
+}
+
 // Swapchain calls coming from dxvk/vkd3d-proton's DXGI based modules
 // For those the menu is drawn on the DXGI swapchain instead
 static bool IsDxgiBackedCaller(void* returnAddress)
@@ -725,6 +744,28 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
 {
     LOG_FUNC();
 
+    void* returnAddress = _ReturnAddress();
+    const bool diagnosticPath = IsCustomNvngxFgVulkanDiag();
+    if (diagnosticPath)
+    {
+        const auto caller = Util::WhoIsTheCaller(returnAddress);
+        LOG_INFO("[VulkanCustomFGDiag] vkCreateDevice entry callerKind={} caller={} physicalDevice={:X} "
+                 "queueInfos={} extensions={} skipHooks={} creatingD3DDevice={}",
+                 GetVkDiagCallerKind(caller), caller, reinterpret_cast<uintptr_t>(physicalDevice),
+                 pCreateInfo != nullptr ? pCreateInfo->queueCreateInfoCount : 0,
+                 pCreateInfo != nullptr ? pCreateInfo->enabledExtensionCount : 0, State::Instance().vulkanSkipHooks,
+                 State::Instance().creatingD3DDevice);
+        if (pCreateInfo != nullptr && pCreateInfo->pQueueCreateInfos != nullptr)
+        {
+            for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+            {
+                const auto& queue = pCreateInfo->pQueueCreateInfos[i];
+                LOG_INFO("[VulkanCustomFGDiag] requested queue[{}] family={} count={}", i, queue.queueFamilyIndex,
+                         queue.queueCount);
+            }
+        }
+    }
+
     VkDeviceCreateInfo localCreateInfo {};
     memcpy(&localCreateInfo, pCreateInfo, sizeof(VkDeviceCreateInfo));
 
@@ -805,8 +846,29 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
             }
         }
 
+        if (diagnosticPath)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] effective vkCreateDevice queues={} extensions={} skipHooks={} "
+                     "creatingD3DDevice={}",
+                     localCreateInfo.queueCreateInfoCount, localCreateInfo.enabledExtensionCount,
+                     State::Instance().vulkanSkipHooks, State::Instance().creatingD3DDevice);
+            if (localCreateInfo.pQueueCreateInfos != nullptr)
+            {
+                for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                {
+                    const auto& queue = localCreateInfo.pQueueCreateInfos[i];
+                    LOG_INFO("[VulkanCustomFGDiag] effective queue[{}] family={} count={}", i, queue.queueFamilyIndex,
+                             queue.queueCount);
+                }
+            }
+        }
+
         result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
     }
+
+    if (diagnosticPath)
+        LOG_INFO("[VulkanCustomFGDiag] vkCreateDevice result={:X} device={:X}", static_cast<uint32_t>(result),
+                 result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
 
     if (result == VK_SUCCESS && !State::Instance().creatingD3DDevice &&
         std::ranges::any_of(std::span(localCreateInfo.ppEnabledExtensionNames, localCreateInfo.enabledExtensionCount),
@@ -1404,7 +1466,17 @@ static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain
 VALIDATE_HOOK(hkvkGetInstanceProcAddr, PFN_vkGetInstanceProcAddr)
 PFN_vkVoidFunction hkvkGetInstanceProcAddr(VkInstance instance, const char* pName)
 {
+    void* returnAddress = _ReturnAddress();
+    const bool diagnosticLookup =
+        IsCustomNvngxFgVulkanDiag() && pName != nullptr && std::strcmp(pName, "vkCreateDevice") == 0;
+    const auto caller = diagnosticLookup ? Util::WhoIsTheCaller(returnAddress) : std::string {};
     auto orgFunc = o_vkGetInstanceProcAddr(instance, pName);
+
+    if (diagnosticLookup)
+        LOG_INFO("[VulkanCustomFGDiag] vkGetInstanceProcAddr name=vkCreateDevice callerKind={} caller={} "
+                 "original={:X} route={}",
+                 GetVkDiagCallerKind(caller), caller, reinterpret_cast<uintptr_t>(orgFunc),
+                 orgFunc != VK_NULL_HANDLE ? "OptiScaler.hkvkCreateDevice" : "null");
 
     if (orgFunc == VK_NULL_HANDLE)
         return VK_NULL_HANDLE;
