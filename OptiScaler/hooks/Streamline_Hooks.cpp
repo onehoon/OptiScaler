@@ -577,11 +577,16 @@ sl::Result StreamlineHooks::hkslSetVulkanInfo(const sl::VulkanInfo& info)
         LOG_INFO("[VulkanCustomFGDiag] correcting graphics queue family/index={}/{} -> {}/{} createdQueueCount={}",
                  info.graphicsQueueFamily, info.graphicsQueueIndex, localInfo.graphicsQueueFamily,
                  localInfo.graphicsQueueIndex, graphicsQueueCount);
+        LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo effective graphicsQueue={}/{} computeQueue={}/{} adjusted=true",
+                 localInfo.graphicsQueueFamily, localInfo.graphicsQueueIndex, localInfo.computeQueueFamily,
+                 localInfo.computeQueueIndex);
         const auto result = o_slSetVulkanInfo(localInfo);
         LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
         return result;
     }
 
+    LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo effective graphicsQueue={}/{} computeQueue={}/{} adjusted=false",
+             info.graphicsQueueFamily, info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
     const auto result = o_slSetVulkanInfo(info);
     LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
     return result;
@@ -1458,8 +1463,6 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
     if (renderApiKnown && renderApi == sl::RenderAPI::eVulkan && primaryGpu.vendorId == VendorId::Intel &&
         state.activeFgInput == FGInput::NvngxFG && state.activeFgNvngx == FGNvngxReplacement::Custom)
     {
-        if (configJson.contains("/external/vk/device/queues/compute/count"_json_pointer))
-            configJson["external"]["vk"]["device"]["queues"]["compute"]["count"] = 2;
         if (configJson.contains("/external/vk/device/queues/graphics/count"_json_pointer))
             configJson["external"]["vk"]["device"]["queues"]["graphics"]["count"] = 0;
     }
