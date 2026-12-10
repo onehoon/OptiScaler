@@ -60,6 +60,8 @@ static std::unordered_set<uint64_t> _hookedDevices;
 static std::mutex _vkApiVersionMutex;
 static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
 static std::unordered_map<VkPhysicalDevice, VkInstance> _physicalDeviceInstances;
+static std::mutex _createdQueueCountsMutex;
+static std::unordered_map<VkDevice, std::unordered_map<uint32_t, uint32_t>> _createdQueueCounts;
 
 static std::mutex _surfaceWindowsMutex;
 static std::unordered_map<VkSurfaceKHR, HWND> _surfaceWindows;
@@ -98,6 +100,21 @@ static VkDevice _lowLatency2Device = VK_NULL_HANDLE;
 
 // Device with VK_KHR/EXT_present_mode_fifo_latest_ready, the override can only use the mode on it
 static VkDevice _fifoLatestReadyDevice = VK_NULL_HANDLE;
+
+bool VulkanHooks::CreatedQueueCount(VkDevice device, uint32_t queueFamily, uint32_t& count)
+{
+    std::scoped_lock lock(_createdQueueCountsMutex);
+    const auto deviceIt = _createdQueueCounts.find(device);
+    if (deviceIt == _createdQueueCounts.end())
+        return false;
+
+    const auto familyIt = deviceIt->second.find(queueFamily);
+    if (familyIt == deviceIt->second.end())
+        return false;
+
+    count = familyIt->second;
+    return true;
+}
 
 // The game's swapchain, its presents ask the game to recreate it when the present mode override changes
 static VkSwapchainKHR _gameSwapchain = VK_NULL_HANDLE;
@@ -707,6 +724,11 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
     // Objects created on the device have to go before it
     if (device != VK_NULL_HANDLE)
     {
+        {
+            std::scoped_lock lock(_createdQueueCountsMutex);
+            _createdQueueCounts.erase(device);
+        }
+
         MenuOverlayVk::ReleaseDevice(device);
         DeferredRelease::ReleaseOwner((uint64_t) device);
 
@@ -879,6 +901,23 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
                             }))
     {
         _fifoLatestReadyDevice = *pDevice;
+    }
+
+    if (result == VK_SUCCESS && pDevice != nullptr && *pDevice != VK_NULL_HANDLE && diagnosticPath &&
+        IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        std::unordered_map<uint32_t, uint32_t> queueCounts;
+        if (localCreateInfo.pQueueCreateInfos != nullptr)
+        {
+            for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+            {
+                const auto& queue = localCreateInfo.pQueueCreateInfos[i];
+                queueCounts[queue.queueFamilyIndex] = queue.queueCount;
+            }
+        }
+
+        std::scoped_lock lock(_createdQueueCountsMutex);
+        _createdQueueCounts[*pDevice] = std::move(queueCounts);
     }
 
     if (result == VK_SUCCESS)

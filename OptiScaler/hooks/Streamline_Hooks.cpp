@@ -10,6 +10,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <upscalers/nvngx/Nvngx_RR.h>
 #include <framegen/xefg/XeFG_Dx12.h>
+#include <hooks/Vulkan_Hooks.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <imgui/ImGuiNotify.hpp>
 
@@ -563,6 +564,23 @@ sl::Result StreamlineHooks::hkslSetVulkanInfo(const sl::VulkanInfo& info)
              Util::WhoIsTheCaller(_ReturnAddress()), info.structVersion, reinterpret_cast<uintptr_t>(info.instance),
              reinterpret_cast<uintptr_t>(info.physicalDevice), reinterpret_cast<uintptr_t>(info.device),
              info.graphicsQueueFamily, info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
+
+    const auto primaryGpu = IdentifyGpu::getPrimaryGpu();
+    uint32_t graphicsQueueCount = 0;
+    if (primaryGpu.vendorId == VendorId::Intel && info.structVersion == sl::kStructVersion3 &&
+        info.graphicsQueueIndex > 0 &&
+        VulkanHooks::CreatedQueueCount(info.device, info.graphicsQueueFamily, graphicsQueueCount) &&
+        graphicsQueueCount == 1)
+    {
+        auto localInfo = info;
+        localInfo.graphicsQueueIndex = 0;
+        LOG_INFO("[VulkanCustomFGDiag] correcting graphics queue family/index={}/{} -> {}/{} createdQueueCount={}",
+                 info.graphicsQueueFamily, info.graphicsQueueIndex, localInfo.graphicsQueueFamily,
+                 localInfo.graphicsQueueIndex, graphicsQueueCount);
+        const auto result = o_slSetVulkanInfo(localInfo);
+        LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
+        return result;
+    }
 
     const auto result = o_slSetVulkanInfo(info);
     LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
