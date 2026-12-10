@@ -62,6 +62,13 @@ static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
 static std::unordered_map<VkPhysicalDevice, VkInstance> _physicalDeviceInstances;
 static std::mutex _createdQueueCountsMutex;
 static std::unordered_map<VkDevice, std::unordered_map<uint32_t, uint32_t>> _createdQueueCounts;
+struct AddedGraphicsQueueInfo
+{
+    uint32_t family = UINT32_MAX;
+    uint32_t index = UINT32_MAX;
+};
+static std::mutex _addedGraphicsQueuesMutex;
+static std::unordered_map<VkDevice, AddedGraphicsQueueInfo> _addedGraphicsQueues;
 static std::mutex _queueGetFunctionsMutex;
 static std::unordered_map<VkDevice, PFN_vkGetDeviceQueue> _getDeviceQueueFunctions;
 static std::unordered_map<VkDevice, PFN_vkGetDeviceQueue2> _getDeviceQueue2Functions;
@@ -106,6 +113,7 @@ static PFN_vkEnumeratePhysicalDeviceGroupsKHR o_vkEnumeratePhysicalDeviceGroupsK
 
 // Those aren't hooked, just grabbed for use
 static PFN_vkGetPhysicalDeviceFeatures2 o_vkGetPhysicalDeviceFeatures2 = nullptr;
+static PFN_vkGetPhysicalDeviceQueueFamilyProperties o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
 PFN_vkCreateSemaphore VulkanHooks::o_vkCreateSemaphore = nullptr;
 PFN_vkAntiLagUpdateAMD VulkanHooks::o_vkAntiLagUpdateAMD = nullptr;
 
@@ -127,6 +135,18 @@ bool VulkanHooks::CreatedQueueCount(VkDevice device, uint32_t queueFamily, uint3
         return false;
 
     count = familyIt->second;
+    return true;
+}
+
+bool VulkanHooks::AddedGraphicsQueue(VkDevice device, uint32_t& queueFamily, uint32_t& queueIndex)
+{
+    std::scoped_lock lock(_addedGraphicsQueuesMutex);
+    const auto it = _addedGraphicsQueues.find(device);
+    if (it == _addedGraphicsQueues.end())
+        return false;
+
+    queueFamily = it->second.family;
+    queueIndex = it->second.index;
     return true;
 }
 
@@ -678,6 +698,37 @@ static uint32_t GetPhysicalDeviceApiVersion(VkPhysicalDevice physicalDevice, VkI
     return 0;
 }
 
+static bool IsIntelPhysicalDevice(VkPhysicalDevice physicalDevice, VkInstance instance)
+{
+    if (instance == VK_NULL_HANDLE || o_vkGetInstanceProcAddr == nullptr)
+        return false;
+
+    auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        o_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+    if (getProperties2 == nullptr)
+    {
+        getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            o_vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+    }
+    if (getProperties2 == nullptr)
+        return false;
+
+    VkPhysicalDeviceIDProperties idProperties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 properties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    properties.pNext = &idProperties;
+    getProperties2(physicalDevice, &properties);
+
+    if (idProperties.deviceLUIDValid != VK_TRUE)
+        return false;
+
+    LUID physicalDeviceLuid {};
+    memcpy(&physicalDeviceLuid, idProperties.deviceLUID, sizeof(physicalDeviceLuid));
+    const auto gpus = IdentifyGpu::getAllGpus();
+    return std::ranges::any_of(
+        gpus, [&](const GpuInformation& gpu)
+        { return gpu.vendorId == VendorId::Intel && IsEqualLUID(physicalDeviceLuid, gpu.luid); });
+}
+
 static void UntrackInstance(VkInstance instance)
 {
     std::scoped_lock lock(_vkApiVersionMutex);
@@ -867,6 +918,10 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
             _createdQueueCounts.erase(device);
         }
         {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.erase(device);
+        }
+        {
             std::scoped_lock lock(_queueGetFunctionsMutex);
             _getDeviceQueueFunctions.erase(device);
             _getDeviceQueue2Functions.erase(device);
@@ -984,6 +1039,176 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
         }
     }
 
+    const VkDeviceCreateInfo preparedCreateInfo = localCreateInfo;
+    std::vector<VkDeviceQueueCreateInfo> experimentQueueInfos;
+    std::vector<std::vector<float>> experimentQueuePriorities;
+    bool appendGraphicsQueue = false;
+    bool addedGraphicsQueueCreated = false;
+    uint32_t experimentGraphicsFamily = UINT32_MAX;
+    uint32_t experimentGraphicsIndex = UINT32_MAX;
+    uint32_t supportedCount = 0;
+    uint32_t requestedCount = 0;
+    uint32_t preparedCount = 0;
+
+    if (diagnosticPath && IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        std::string skipReason;
+
+        if (State::Instance().creatingD3DDevice)
+            skipReason = "d3d_device_creation";
+        else if (State::Instance().vulkanSkipHooks)
+            skipReason = "vulkan_hooks_skipped";
+        else if (StreamlineProxy::IsInitializing())
+            skipReason = "internal_streamline_device";
+        else if (IsDxgiBackedCaller(returnAddress))
+            skipReason = "dxgi_backed_device";
+        else if (fg == nullptr)
+            skipReason = "frame_generation_feature_unavailable";
+        else if (!IsIntelPhysicalDevice(physicalDevice, physicalDeviceInstance))
+            skipReason = "physical_device_not_confirmed_as_intel";
+        else if (o_vkGetPhysicalDeviceQueueFamilyProperties == nullptr)
+            skipReason = "queue_family_properties_function_unavailable";
+        else if (pCreateInfo == nullptr || pCreateInfo->pQueueCreateInfos == nullptr ||
+                 pCreateInfo->queueCreateInfoCount == 0)
+            skipReason = "original_queue_request_unavailable";
+        else
+        {
+            uint32_t familyCount = 0;
+            o_vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+            if (familyCount == 0)
+                skipReason = "queue_family_properties_empty";
+            else
+            {
+                std::vector<VkQueueFamilyProperties> familyProperties(familyCount);
+                uint32_t queriedFamilyCount = familyCount;
+                o_vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queriedFamilyCount,
+                                                           familyProperties.data());
+                if (queriedFamilyCount == 0 || queriedFamilyCount > familyCount)
+                    skipReason = "queue_family_properties_query_invalid";
+                else
+                {
+                    familyProperties.resize(queriedFamilyCount);
+                    struct GraphicsFamilyRequest
+                    {
+                        uint32_t family;
+                        uint32_t queueCount;
+                    };
+                    std::vector<GraphicsFamilyRequest> graphicsRequests;
+
+                    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+                    {
+                        const auto& request = pCreateInfo->pQueueCreateInfos[i];
+                        if (request.flags != 0 || request.queueCount == 0 ||
+                            request.queueFamilyIndex >= familyProperties.size() ||
+                            (familyProperties[request.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0)
+                            continue;
+
+                        LOG_INFO("[VulkanCustomFGDiag] graphics queue candidate family={} flags={:X} supported={} "
+                                 "originalRequested={}",
+                                 request.queueFamilyIndex, familyProperties[request.queueFamilyIndex].queueFlags,
+                                 familyProperties[request.queueFamilyIndex].queueCount, request.queueCount);
+                        graphicsRequests.push_back({ request.queueFamilyIndex, request.queueCount });
+                    }
+
+                    if (graphicsRequests.empty())
+                        skipReason = "no_requested_unprotected_graphics_family";
+                    else if (graphicsRequests.size() != 1)
+                        skipReason = "ambiguous_requested_graphics_families";
+                    else
+                    {
+                        const auto& request = graphicsRequests.front();
+                        experimentGraphicsFamily = request.family;
+                        requestedCount = request.queueCount;
+                        supportedCount = familyProperties[request.family].queueCount;
+
+                        size_t preparedQueueInfoIndex = std::numeric_limits<size_t>::max();
+                        for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                        {
+                            const auto& preparedQueue = localCreateInfo.pQueueCreateInfos[i];
+                            if (preparedQueue.queueFamilyIndex != request.family || preparedQueue.flags != 0)
+                                continue;
+                            if (preparedQueueInfoIndex != std::numeric_limits<size_t>::max())
+                            {
+                                preparedQueueInfoIndex = std::numeric_limits<size_t>::max();
+                                skipReason = "ambiguous_prepared_graphics_queue_info";
+                                break;
+                            }
+                            preparedQueueInfoIndex = i;
+                            preparedCount = preparedQueue.queueCount;
+                        }
+
+                        if (skipReason.empty() && preparedQueueInfoIndex == std::numeric_limits<size_t>::max())
+                            skipReason = "prepared_graphics_queue_info_unavailable";
+                        else if (skipReason.empty() && preparedCount > requestedCount)
+                            skipReason = "required_separate_queue_already_prepared";
+                        else if (skipReason.empty() && preparedCount != requestedCount)
+                            skipReason = "prepared_queue_count_differs_from_original";
+                        else if (skipReason.empty() && requestedCount >= 2)
+                            skipReason = "required_separate_queue_already_requested";
+                        else if (skipReason.empty() && requestedCount != 1)
+                            skipReason = "host_graphics_queue_count_not_one";
+                        else if (skipReason.empty() && preparedCount >= supportedCount)
+                            skipReason = "no_unused_graphics_queue_capacity";
+                        else if (skipReason.empty())
+                        {
+                            bool prioritiesValid = true;
+                            for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                            {
+                                const auto& queueInfo = localCreateInfo.pQueueCreateInfos[i];
+                                if (queueInfo.queueCount == 0 || queueInfo.pQueuePriorities == nullptr)
+                                {
+                                    prioritiesValid = false;
+                                    break;
+                                }
+                            }
+
+                            if (!prioritiesValid)
+                                skipReason = "queue_priorities_unavailable_for_owned_copy";
+                            else
+                            {
+                                experimentQueueInfos.assign(localCreateInfo.pQueueCreateInfos,
+                                                            localCreateInfo.pQueueCreateInfos +
+                                                                localCreateInfo.queueCreateInfoCount);
+                                experimentQueuePriorities.resize(localCreateInfo.queueCreateInfoCount);
+                                for (uint32_t i = 0; i < localCreateInfo.queueCreateInfoCount; ++i)
+                                {
+                                    const auto& queueInfo = localCreateInfo.pQueueCreateInfos[i];
+                                    experimentQueuePriorities[i].assign(
+                                        queueInfo.pQueuePriorities, queueInfo.pQueuePriorities + queueInfo.queueCount);
+                                }
+
+                                experimentQueuePriorities[preparedQueueInfoIndex].push_back(1.0f);
+                                experimentQueueInfos[preparedQueueInfoIndex].queueCount++;
+                                for (uint32_t i = 0; i < experimentQueueInfos.size(); ++i)
+                                    experimentQueueInfos[i].pQueuePriorities = experimentQueuePriorities[i].data();
+
+                                experimentGraphicsIndex = preparedCount;
+                                localCreateInfo.queueCreateInfoCount =
+                                    static_cast<uint32_t>(experimentQueueInfos.size());
+                                localCreateInfo.pQueueCreateInfos = experimentQueueInfos.data();
+                                appendGraphicsQueue = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (appendGraphicsQueue)
+        {
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue experiment case=A reason=append_one family={} "
+                     "supported={} originalRequested={} preparedBefore={} preparedAfter={} addedIndex={}",
+                     experimentGraphicsFamily, supportedCount, requestedCount, preparedCount, preparedCount + 1,
+                     experimentGraphicsIndex);
+        }
+        else
+        {
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue experiment case=B reason={} family={} supported={} "
+                     "originalRequested={} prepared={}",
+                     skipReason, experimentGraphicsFamily, supportedCount, requestedCount, preparedCount);
+        }
+    }
+
     VkResult result;
     bool timelineSemaphoresEnabled = false;
     bool antiLagFeatureEnabled = false;
@@ -1028,7 +1253,38 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
             }
         }
 
-        result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+        if (appendGraphicsQueue)
+        {
+            result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+            LOG_INFO("[VulkanCustomFGDiag] graphics queue append vkCreateDevice result={:X} device={:X}",
+                     static_cast<uint32_t>(result),
+                     result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
+
+            if (result == VK_SUCCESS)
+                addedGraphicsQueueCreated = true;
+            else if (pDevice != nullptr)
+            {
+                *pDevice = VK_NULL_HANDLE;
+                localCreateInfo.queueCreateInfoCount = preparedCreateInfo.queueCreateInfoCount;
+                localCreateInfo.pQueueCreateInfos = preparedCreateInfo.pQueueCreateInfos;
+                LOG_WARN("[VulkanCustomFGDiag] graphics queue append failed; retrying once with prepared queue request "
+                         "family={} supported={} originalRequested={} prepared={}",
+                         experimentGraphicsFamily, supportedCount, requestedCount, preparedCount);
+                result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
+                LOG_INFO("[VulkanCustomFGDiag] prepared queue fallback vkCreateDevice result={:X} device={:X}",
+                         static_cast<uint32_t>(result),
+                         result == VK_SUCCESS && pDevice != nullptr ? reinterpret_cast<uintptr_t>(*pDevice) : 0);
+            }
+            else
+            {
+                LOG_WARN(
+                    "[VulkanCustomFGDiag] graphics queue append failed and no output VkDevice pointer was supplied; "
+                    "prepared queue fallback skipped result={:X}",
+                    static_cast<uint32_t>(result));
+            }
+        }
+        else
+            result = o_vkCreateDevice(physicalDevice, &localCreateInfo, pAllocator, pDevice);
     }
 
     if (diagnosticPath)
@@ -1061,6 +1317,12 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
 
         std::scoped_lock lock(_createdQueueCountsMutex);
         _createdQueueCounts[*pDevice] = std::move(queueCounts);
+    }
+
+    if (result == VK_SUCCESS && pDevice != nullptr && *pDevice != VK_NULL_HANDLE && addedGraphicsQueueCreated)
+    {
+        std::scoped_lock lock(_addedGraphicsQueuesMutex);
+        _addedGraphicsQueues[*pDevice] = { experimentGraphicsFamily, experimentGraphicsIndex };
     }
 
     if (result == VK_SUCCESS)
@@ -2004,6 +2266,9 @@ void VulkanHooks::Hook(HMODULE vulkan1)
     address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkGetPhysicalDeviceFeatures2");
     o_vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2) address;
 
+    address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkGetPhysicalDeviceQueueFamilyProperties");
+    o_vkGetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties) address;
+
     address = KernelBaseProxy::GetProcAddress_()(vulkan1, "vkCreateSemaphore");
     o_vkCreateSemaphore = (PFN_vkCreateSemaphore) address;
 
@@ -2057,6 +2322,7 @@ void VulkanHooks::Hook(HMODULE vulkan1)
         o_vkEnumeratePhysicalDeviceGroups = nullptr;
         o_vkEnumeratePhysicalDeviceGroupsKHR = nullptr;
         o_vkCreateWin32SurfaceKHR = nullptr;
+        o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
         // o_vkCmdPipelineBarrier = nullptr;
 
         {
@@ -2065,6 +2331,10 @@ void VulkanHooks::Hook(HMODULE vulkan1)
             _getDeviceQueue2Functions.clear();
             _instanceGetDeviceQueueFunction = nullptr;
             _instanceGetDeviceQueue2Function = nullptr;
+        }
+        {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.clear();
         }
 
         std::scoped_lock lock(_vkApiVersionMutex);
@@ -2158,6 +2428,7 @@ void VulkanHooks::Unhook()
         o_vkEnumeratePhysicalDeviceGroups = nullptr;
         o_vkEnumeratePhysicalDeviceGroupsKHR = nullptr;
         o_vkCreateWin32SurfaceKHR = nullptr;
+        o_vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
         // o_vkCmdPipelineBarrier = nullptr;
 
         {
@@ -2166,6 +2437,10 @@ void VulkanHooks::Unhook()
             _getDeviceQueue2Functions.clear();
             _instanceGetDeviceQueueFunction = nullptr;
             _instanceGetDeviceQueue2Function = nullptr;
+        }
+        {
+            std::scoped_lock lock(_addedGraphicsQueuesMutex);
+            _addedGraphicsQueues.clear();
         }
 
         std::scoped_lock lock(_vkApiVersionMutex);

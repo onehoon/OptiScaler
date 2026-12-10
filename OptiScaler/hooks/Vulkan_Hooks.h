@@ -11,6 +11,7 @@ class VulkanHooks
 
     // Queue counts from the effective create info of a successfully created device.
     static bool CreatedQueueCount(VkDevice device, uint32_t queueFamily, uint32_t& count);
+    static bool AddedGraphicsQueue(VkDevice device, uint32_t& queueFamily, uint32_t& queueIndex);
 
     // The device's vkSignalSemaphore, or vkSignalSemaphoreKHR on devices with only VK_KHR_timeline_semaphore.
     // VK_ERROR_FEATURE_NOT_PRESENT when the device has neither.

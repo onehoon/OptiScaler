@@ -10,6 +10,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <upscalers/nvngx/Nvngx_RR.h>
 #include <framegen/xefg/XeFG_Dx12.h>
+#include <hooks/Vulkan_Hooks.h>
 #include <proxies/KernelBase_Proxy.h>
 #include <imgui/ImGuiNotify.hpp>
 
@@ -566,6 +567,18 @@ sl::Result StreamlineHooks::hkslSetVulkanInfo(const sl::VulkanInfo& info)
 
     LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo effective graphicsQueue={}/{} computeQueue={}/{} adjusted=false",
              info.graphicsQueueFamily, info.graphicsQueueIndex, info.computeQueueFamily, info.computeQueueIndex);
+    if (IdentifyGpu::getPrimaryGpu().vendorId == VendorId::Intel)
+    {
+        uint32_t addedGraphicsFamily = 0;
+        uint32_t addedGraphicsIndex = 0;
+        const bool addedQueueTracked =
+            VulkanHooks::AddedGraphicsQueue(info.device, addedGraphicsFamily, addedGraphicsIndex);
+        LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo addedGraphicsQueue tracked={} family/index={}/{} "
+                 "matchesSL={}",
+                 addedQueueTracked, addedGraphicsFamily, addedGraphicsIndex,
+                 addedQueueTracked && info.graphicsQueueFamily == addedGraphicsFamily &&
+                     info.graphicsQueueIndex == addedGraphicsIndex);
+    }
     const auto result = o_slSetVulkanInfo(info);
     LOG_INFO("[VulkanCustomFGDiag] slSetVulkanInfo result={:X}", static_cast<uint32_t>(result));
     return result;
